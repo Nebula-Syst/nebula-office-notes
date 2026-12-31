@@ -1,6 +1,6 @@
 [package]
-name = "nebula-notes"
-description = "Nebula Notes desktop app"
+name = "nebula-office-notes"
+description = "Nebula Office Notes desktop app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

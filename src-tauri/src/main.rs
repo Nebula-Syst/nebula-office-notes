@@ -134,7 +134,7 @@ fn main() {
             keep_window
         ])
         .run(tauri::generate_context!())
-        .expect("could not start Nebula Notes");
+        .expect("could not start Nebula Office Notes");
 }
 
 #[cfg(test)]

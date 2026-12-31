@@ -1,8 +1,8 @@
 # Privacy policy
 
-*Applies to Nebula Notes for desktop and web. Last changed on 31 December 2026.*
+*Applies to Nebula Office Notes for desktop and web. Last changed on 31 December 2026.*
 
-Nebula Notes has no accounts, no servers, no analytics and no advertising. Nebula Systems does not receive
+Nebula Office Notes has no accounts, no servers, no analytics and no advertising. Nebula Systems does not receive
 your notes or any other data from the app.
 
 **This program will not transfer any information to other networked systems unless specifically requested by
@@ -11,7 +11,7 @@ the user or the person installing or operating it.**
 ## Where your notes are
 
 - **Desktop:** as files in your user's application data folder. On Windows,
-  `%APPDATA%\com.nebulasyst.notes\notes`.
+  `%APPDATA%\com.nebulasyst.office.notes\notes`.
 - **Web:** in the storage of the browser you use (IndexedDB). Clearing the site's data deletes them.
 
 Sections you protect with a password are encrypted. The rest is not.
@@ -28,4 +28,4 @@ Sections you protect with a password are encrypted. The rest is not.
 
 ## Contact
 
-Open an issue at https://github.com/Nebula-Syst/nebula-notes/issues.
+Open an issue at https://github.com/Nebula-Syst/nebula-office-notes/issues.

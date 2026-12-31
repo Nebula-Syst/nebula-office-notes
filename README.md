@@ -1,6 +1,6 @@
 <img src="icon-128.png" alt="" width="72" height="72">
 
-# Nebula Notes
+# Nebula Office Notes
 
 Cuaderno digital libre de Nebula Systems, la primera app de **Nebula Office**: cuadernos, secciones y
 páginas en las que se escribe en cualquier punto, con etiquetas, dibujo a mano, tablas, imágenes,
@@ -61,7 +61,7 @@ pago, así que Windows y macOS avisan al abrirlos la primera vez.
 El modelo de datos solo habla con la interfaz descrita en `src/data/backend.js`. Una futura nube de Nebula
 sería otra implementación de ella.
 
-Las notas del escritorio en Windows están en `%APPDATA%\com.nebulasyst.notes\notes`.
+Las notas del escritorio en Windows están en `%APPDATA%\com.nebulasyst.office.notes\notes`.
 
 ## Code signing policy
 

@@ -68,7 +68,7 @@ describe('App', () => {
   });
 
   it('opens the starter notebook on its first page', () => {
-    expect(document.title).toBe('Untitled Page - Nebula Notes');
+    expect(document.title).toBe('Untitled Page - Notes');
     expect(app.nav.nbButton.textContent).toContain("sam's Notebook");
     const sections = [...app.nav.sectionsList.querySelectorAll('.row')].map((r) => r.textContent);
     expect(sections).toEqual(['Quick Notes', 'New Section 1']);
@@ -102,7 +102,7 @@ describe('App', () => {
     await tick();
     expect(store.findPage(app.state.pageId).meta.title).toBe('Groceries');
     expect(app.nav.pagesList.textContent).toContain('Groceries');
-    expect(document.title).toBe('Groceries - Nebula Notes');
+    expect(document.title).toBe('Groceries - Notes');
   });
 
   it('creates a note container by clicking the canvas and saves its text', async () => {

@@ -78,10 +78,10 @@ jobs:
           mkdir out
           find target -path '*/release/bundle/*' -type f \( -name '*-setup.exe' -o -name '*.dmg' -o -name '*.deb' -o -name '*.AppImage' \) | while read -r f; do
             case "$f" in
-              *-setup.exe) cp "$f" out/nebula-notes-windows-x64-setup.exe ;;
-              *.dmg) cp "$f" out/nebula-notes-macos-universal.dmg ;;
-              *.deb) cp "$f" out/nebula-notes-linux-x64.deb ;;
-              *.AppImage) cp "$f" out/nebula-notes-linux-x64.AppImage ;;
+              *-setup.exe) cp "$f" out/nebula-office-notes-windows-x64-setup.exe ;;
+              *.dmg) cp "$f" out/nebula-office-notes-macos-universal.dmg ;;
+              *.deb) cp "$f" out/nebula-office-notes-linux-x64.deb ;;
+              *.AppImage) cp "$f" out/nebula-office-notes-linux-x64.AppImage ;;
             esac
           done
           ls -l out
@@ -108,8 +108,8 @@ jobs:
       - name: Publish the release
         run: |
           cd out
-          sha256sum nebula-notes-* > SHA256SUMS.txt
+          sha256sum nebula-office-notes-* > SHA256SUMS.txt
           case "$GITHUB_REF_NAME" in *-*) pre=--prerelease ;; *) pre= ;; esac
           # A draft until every file is up, so nobody finds a release half done.
-          gh release create "$GITHUB_REF_NAME" --verify-tag --draft $pre --title "Nebula Notes ${GITHUB_REF_NAME#v}" --generate-notes *
+          gh release create "$GITHUB_REF_NAME" --verify-tag --draft $pre --title "Nebula Office Notes ${GITHUB_REF_NAME#v}" --generate-notes *
           gh release edit "$GITHUB_REF_NAME" --draft=false

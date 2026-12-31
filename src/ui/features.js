@@ -3,7 +3,7 @@ import { icon } from '../lib/icons.js';
 import { uid } from '../lib/ids.js';
 import { shortcutLabel } from '../lib/platform.js';
 import { isNative, openExternal, saveNative } from '../lib/native.js';
-import { SOURCE_URL } from '../lib/app-info.js';
+import { APP_NAME, SOURCE_URL } from '../lib/app-info.js';
 import { toLocalInput } from '../lib/dates.js';
 import { sanitizeHtml, safeUrl, htmlToText } from '../lib/sanitize.js';
 import { htmlToMarkdown, markdownToHtml } from '../lib/markdown.js';
@@ -1333,11 +1333,11 @@ export function helpDialog(app) {
 
 export function aboutDialog() {
   openDialog({
-    title: 'About Nebula Notes',
+    title: 'About Notes',
     width: 440,
     body: h('div.about',
       h('img', { src: './favicon.svg', alt: '', width: 56, height: 56 }),
-      h('p', h('strong', 'Nebula Notes'), ' is a free-form digital notebook by Nebula Systems, part of Nebula Office. Your notebooks are stored on this device.'),
+      h('p', h('strong', APP_NAME), ' is a free-form digital notebook by Nebula Systems. Your notebooks are stored on this device.'),
       h('p', h('a', { href: SOURCE_URL, onclick: (e) => { e.preventDefault(); openExternal(SOURCE_URL); } }, 'Source code')),
       h('p.field-hint', 'Free software under the GNU AGPL v3, based on Notes from The Everything Project by Puter Technologies Inc. Icons from Lucide (ISC license). Ink smoothing by perfect-freehand (MIT license). Equations by Temml (MIT license). PDF printouts by pdf.js (Apache-2.0 license).'),
     ),

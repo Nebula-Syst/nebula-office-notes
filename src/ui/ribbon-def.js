@@ -105,6 +105,6 @@ export function fileMenu(app) {
     { label: 'Theme', icon: app.commands.get('theme').dynamicIcon(), submenu: () => app.commands.get('theme').menu(app) },
     { type: 'sep' },
     { label: 'Keyboard Shortcuts', icon: 'keyboard', shortcut: 'Mod+Shift+Slash', run: () => app.runCommand('shortcuts') },
-    { label: 'About Nebula Notes', icon: 'info', run: () => app.runCommand('about') },
+    { label: 'About Notes', icon: 'info', run: () => app.runCommand('about') },
   ];
 }
