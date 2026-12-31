@@ -1,18 +1,14 @@
 /**
- * AI assistance through Puter's AI service. Requests run against the
- * signed-in user's own Puter account.
+ * AI assistance. No provider ships with the app yet, so the Assist command
+ * stays off; the pane works with any object of this shape.
  */
 export function createAi() {
   return {
     available() {
-      return typeof puter !== 'undefined' && Boolean(puter.ai?.chat);
+      return false;
     },
-    async ask(prompt) {
-      const res = await puter.ai.chat(prompt);
-      if (typeof res === 'string') return res;
-      const content = res?.message?.content;
-      if (Array.isArray(content)) return content.map((c) => c.text || '').join('');
-      return String(content ?? res?.text ?? res ?? '');
+    async ask() {
+      throw new Error('No AI provider is set up');
     },
   };
 }

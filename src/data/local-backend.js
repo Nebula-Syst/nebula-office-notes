@@ -1,10 +1,9 @@
 /**
- * Browser-only backend on IndexedDB, used by the development sandbox
- * (?local) so the app can be tried without a Puter account.
+ * Notebooks in this browser, on IndexedDB. Nothing leaves the device.
  */
 function open() {
   return new Promise((resolve, reject) => {
-    const req = indexedDB.open('notes-local', 1);
+    const req = indexedDB.open('nebula-notes', 1);
     req.onupgradeneeded = () => req.result.createObjectStore('files');
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
@@ -45,10 +44,6 @@ export async function localBackend() {
       const keys = await tx('readonly', (s) => s.getAllKeys());
       const prefix = `${dir}/`;
       return keys.filter((k) => k.startsWith(prefix) && !k.slice(prefix.length).includes('/')).map((k) => ({ name: k.slice(prefix.length), isDir: false }));
-    },
-    async readURL(path) {
-      const v = await this.readBlob(path);
-      return URL.createObjectURL(v instanceof Blob ? v : new Blob([v], { type: 'application/json' }));
     },
   };
 }

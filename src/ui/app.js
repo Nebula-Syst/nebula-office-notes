@@ -1,6 +1,8 @@
 import { h, announce, debounce } from '../lib/dom.js';
 import { icon } from '../lib/icons.js';
 import { matchShortcut, modKey, shortcutLabel } from '../lib/platform.js';
+import { isNative } from '../lib/native.js';
+import { APP_NAME } from '../lib/app-info.js';
 import { SECTION_COLORS } from '../data/colors.js';
 import { PageEditor } from '../editor/page-editor.js';
 import { queryFormat, FONTS, SIZES, setFontName, setFontSize, setColor, setHighlight, DEFAULT_SIZE } from '../editor/format.js';
@@ -23,21 +25,18 @@ import { FindBar } from './find.js';
 import { Dictation } from './dictation.js';
 import { createAi } from './assist.js';
 import { KeyTips } from './keytips.js';
-import { appsButton, closeAppsPanel, destroyAppsPanel } from './apps-panel.js';
-import { userMenu, USER_MENU_TAG } from './user-menu.js';
 
 /**
  * The application controller: owns navigation state and wires the store,
  * the navigation panes, the ribbon and the page editor together.
  */
 export class App {
-  constructor(root, { store, user, env = 'web', onSignOut, onSessionChange, readOnlyView = false }) {
+  constructor(root, { store, user, env = 'web', onSignOut, readOnlyView = false }) {
     this.root = root;
     this.store = store;
     this.user = user;
     this.env = env;
     this.onSignOut = onSignOut;
-    this.onSessionChange = onSessionChange;
     this.readOnlyView = readOnlyView;
     const p = prefs();
     this.state = {
@@ -63,7 +62,6 @@ export class App {
     this.build();
     this.bindStore();
     this.bindKeys();
-    this.bindDriveDrops();
     this.keytips = new KeyTips(this);
     installTooltips(document);
     this.removeThemeListener = onThemeChange(() => this.themeChanged());
@@ -82,8 +80,6 @@ export class App {
     this.disposers = [];
     this.editor.destroy();
     this.removeThemeListener?.();
-    destroyAppsPanel();
-    this.userMenu?.dispose();
     document.getElementById('tag-styles')?.remove();
   }
 
@@ -112,28 +108,20 @@ export class App {
     this.syncBtn = h('button.icon-btn.sync-btn', { type: 'button', 'aria-label': 'All changes saved', 'data-tip': 'All changes saved', 'data-status': 'saved', onclick: () => this.syncNow() }, icon('cloudCheck', 18));
     this.shareBtn = h('button.share-btn', { type: 'button', 'data-tip': 'Share', 'aria-label': 'Share', onclick: () => this.runCommand('share') }, icon('share', 16), h('span', 'Share'));
     this.mobileMore = h('button.icon-btn.mobile-only', { type: 'button', 'aria-label': 'More commands' }, icon('more', 20));
-    // Where puter.js has <puter-user-menu> (user-menu.js), it ends the title bar with the Apps launcher and the
-    // account, and the app's own Apps button and the rail's account button stand down. Its Sign out is the app's,
-    // which saves first; a sign-in or sign-out it did by itself reaches the app as a session change.
-    this.userMenu = userMenu({ env: this.env, onSignOut: this.onSignOut ? () => this.signOut() : null, onSessionChange: () => this.onSessionChange?.() });
-    // Otherwise Puter's apps, just left of the right-most control (Share; More on phones).
-    this.appsBtn = this.userMenu ? null : appsButton({ env: this.env });
     this.mobileMore.addEventListener('click', () => {
       if (this.mobileMore._menuJustClosed) return;
-      closeAppsPanel();
-      // Phones have no rail, so More carries the account menu too. Beside the element only its Theme, Keyboard
-      // Shortcuts and About would be left, and the File menu has all three.
-      const items = this.userMenu ? fileMenu(this) : [...fileMenu(this), { type: 'sep' }, ...this.accountItems()];
+      // Phones have no rail, so More carries the account menu too.
+      const items = [...fileMenu(this), { type: 'sep' }, ...this.accountItems()];
       openMenu(this.mobileMore, items, { label: 'More commands', align: 'end' });
     });
     this.titlebar = h('header.titlebar', { role: 'banner' },
       h('div.titlebar-start',
         this.mobileBack,
-        h('div.app-mark', h('img', { src: './favicon.svg', alt: '' }), h('span', 'Notes')),
+        h('div.app-mark', h('img', { src: './favicon.svg', alt: '' }), h('span', APP_NAME)),
         h('span.desktop-only', { style: { display: 'contents' } }, this.undoBtn, this.redoBtn, moreBtn),
       ),
       this.titleText,
-      h('div.titlebar-end', this.syncBtn, this.appsBtn, this.shareBtn, this.mobileMore, this.userMenu),
+      h('div.titlebar-end', this.syncBtn, this.shareBtn, this.mobileMore),
     );
 
     // Ribbon
@@ -155,12 +143,11 @@ export class App {
     this.avatar = h('button.avatar-btn', { type: 'button', 'aria-label': 'Account', 'data-tip': this.user?.username || 'Account', 'aria-haspopup': 'menu', 'aria-expanded': 'false' }, this.initials());
     this.avatar.addEventListener('click', () => {
       if (this.avatar._menuJustClosed) return;
-      closeAppsPanel();
       const r = this.avatar.getBoundingClientRect();
       openMenu({ x: r.right + 6, y: r.bottom }, this.accountItems(), { label: 'Account' });
     });
     this.rail.append(...Object.values(this.railButtons), h('span.rail-spacer'));
-    if (!this.userMenu) this.rail.append(this.avatar);
+    this.rail.append(this.avatar);
 
     this.nav = new Nav(this);
     this.search = new SearchPanel(this);
@@ -188,7 +175,6 @@ export class App {
     this.setMobileView('sections');
     this.listen(window, 'resize', debounce(() => this.applyLayout(), 150));
     this.updateSync(this.store.status);
-    this.loadAvatar();
   }
 
   chromeButton(id) {
@@ -222,25 +208,15 @@ export class App {
     return name ? name.slice(0, 2).toUpperCase() : icon('user', 18);
   }
 
-  async loadAvatar() {
-    if (this.userMenu || !this.user || typeof puter === 'undefined' || !puter.auth?.getProfilePicture) return;
-    try {
-      const pic = await puter.auth.getProfilePicture();
-      if (pic) this.avatar.replaceChildren(h('img', { src: pic, alt: '' }));
-    } catch {
-      /* initials stay */
-    }
-  }
-
   accountItems() {
     const items = [];
     if (this.user) items.push({ type: 'header', label: this.user.username });
     items.push(
       { label: 'Theme', icon: this.commands.get('theme').dynamicIcon(), submenu: () => this.commands.get('theme').menu(this) },
       { label: 'Keyboard Shortcuts', icon: 'keyboard', run: () => this.runCommand('shortcuts') },
-      { label: 'About Notes', icon: 'info', run: () => this.runCommand('about') },
+      { label: `About ${APP_NAME}`, icon: 'info', run: () => this.runCommand('about') },
     );
-    if (this.env !== 'app' && this.onSignOut) {
+    if (this.onSignOut) {
       items.push({ type: 'sep' }, { label: 'Sign Out', icon: 'logout', run: () => this.signOut() });
     }
     return items;
@@ -385,7 +361,7 @@ export class App {
         this.refreshFromCloud();
       }
     });
-    // Switching between visible windows (or Puter app windows) changes
+    // Switching between visible windows changes
     // focus, not visibility. Another window may have saved meanwhile: until
     // the refresh has looked, a save here merges instead of writing over it.
     this.listen(window, 'focus', () => {
@@ -427,7 +403,7 @@ export class App {
       await this.store.refresh();
       toast(this.store.status === 'error' ? "Some changes couldn't be saved yet. Retrying." : 'All changes saved', { kind: this.store.status === 'error' ? 'error' : 'info' });
     } catch {
-      toast("Couldn't reach your cloud storage. Changes will be retried.", { kind: 'error' });
+      toast("Couldn't save your changes. They are kept and will be retried.", { kind: 'error' });
     }
   }
 
@@ -509,7 +485,7 @@ export class App {
   updateTitle() {
     const title = this.currentTitle();
     const nb = this.store.notebook(this.state.notebookId);
-    document.title = this.state.pageId ? `${title} - Notes` : 'Notes';
+    document.title = this.state.pageId ? `${title} - ${APP_NAME}` : APP_NAME;
     this.pageHeading.textContent = this.state.pageId ? title : 'Notes';
     if (!this.isPhone()) this.titleText.textContent = nb ? `${title}${this.state.pageId ? ' - ' : ''}${this.state.pageId ? nb.name : ''}` : 'Notes';
     else if (this.root.dataset.mobileView === 'page') this.titleText.textContent = title;
@@ -628,7 +604,7 @@ export class App {
       const retry = h('button.btn.primary', { type: 'button', onclick: () => id && this.openPage(id, { focus: true }) }, 'Try again');
       body = kind === 'damaged'
         ? h('div', icon('cloudOff', 32), h('h2', "This page can't be opened"), h('p', 'Its file is damaged.'), retry)
-        : h('div', icon('cloudOff', 32), h('h2', "Couldn't open this page"), h('p', 'Check your connection and try again.'), retry);
+        : h('div', icon('cloudOff', 32), h('h2', "Couldn't open this page"), h('p', 'Try again.'), retry);
     } else if (kind === 'locked') {
       body = h('div', icon('lock', 32), h('h2', 'This section is password protected'), h('p', 'Enter its password to see its pages.'), h('button.btn.primary', { type: 'button', onclick: () => section && this.selectSection(section.id) }, 'Unlock'));
     } else if (!this.store.notebook(this.state.notebookId)) {
@@ -1305,8 +1281,7 @@ export class App {
         this.cycleRegions(e.shiftKey ? -1 : 1);
         return;
       }
-      // Keys from inside <puter-user-menu> arrive as the element's: its menu's arrows, Enter and Escape are its own.
-      const inField = e.target.closest?.(`input, textarea, select, ${USER_MENU_TAG}`);
+      const inField = e.target.closest?.('input, textarea, select');
       for (const c of shortcutCommands) {
         if (!matchShortcut(e, c.key)) continue;
         // Plain typing keys stay in form fields.
@@ -1429,9 +1404,7 @@ export class App {
   // ------------------------------------------------------------ feature entry points
 
   copyLink(kind, id) {
-    // Without the query string, like the link in the Share dialog: inside
-    // Puter it holds the app window's launch parameters, which are not part
-    // of a link to keep or pass on.
+    // Without the query string, like the link in the Share dialog.
     const url = `${location.origin}${location.pathname}#${kind}=${id}`;
     navigator.clipboard?.writeText(url).then(() => toast('Link copied'), () => toast("Couldn't copy the link."));
   }
@@ -1470,15 +1443,6 @@ export class App {
 
   pickFiles(opts) {
     return features.pickFiles(this, opts);
-  }
-
-  /** Puter's own file picker, when the SDK provides one. */
-  cloudPicker() {
-    return typeof puter !== 'undefined' && typeof puter.ui?.showOpenFilePicker === 'function' ? puter.ui.showOpenFilePicker.bind(puter.ui) : null;
-  }
-
-  pickFromCloud(opts) {
-    return features.pickFromCloud(this, opts);
   }
 
   insertPrintout(file) {
@@ -1536,34 +1500,6 @@ export class App {
 
   exportNotebook() {
     return features.exportNotebook(this, this.state.notebookId);
-  }
-
-  importFromCloud() {
-    return features.importFromCloud(this);
-  }
-
-  /** Double-click or Open with on the Puter desktop, in a desktop window or a browser tab it opened. */
-  openLaunchItems(items) {
-    return features.openLaunchItems(this, items);
-  }
-
-  /**
-   * Files dragged in from a Puter desktop folder don't come the browser's
-   * way: the SDK dispatches a drop of its own on the element under the
-   * pointer, with the drive entries and the point in its detail and no
-   * dataTransfer. On the page they go in as a drop from this device does;
-   * anywhere else they are opened (imported).
-   */
-  bindDriveDrops() {
-    this.listen(window, 'drop', (e) => {
-      const items = e.detail?.items;
-      if (e.dataTransfer || !Array.isArray(items)) return;
-      e.preventDefault();
-      if (document.querySelector('dialog[open]')) return;
-      const ed = this.editor;
-      if (ed.page && !ed.readOnly && ed.scroller.contains(e.target)) features.dropDriveItems(this, items, { target: e.target, clientX: e.detail.clientX, clientY: e.detail.clientY }).catch((err) => this.reportError(err));
-      else features.openDriveItems(this, items).catch((err) => this.reportError(err));
-    });
   }
 
   importFiles() {

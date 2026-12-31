@@ -68,7 +68,7 @@ describe('App', () => {
   });
 
   it('opens the starter notebook on its first page', () => {
-    expect(document.title).toBe('Untitled Page - Notes');
+    expect(document.title).toBe('Untitled Page - Nebula Notes');
     expect(app.nav.nbButton.textContent).toContain("sam's Notebook");
     const sections = [...app.nav.sectionsList.querySelectorAll('.row')].map((r) => r.textContent);
     expect(sections).toEqual(['Quick Notes', 'New Section 1']);
@@ -102,7 +102,7 @@ describe('App', () => {
     await tick();
     expect(store.findPage(app.state.pageId).meta.title).toBe('Groceries');
     expect(app.nav.pagesList.textContent).toContain('Groceries');
-    expect(document.title).toBe('Groceries - Notes');
+    expect(document.title).toBe('Groceries - Nebula Notes');
   });
 
   it('creates a note container by clicking the canvas and saves its text', async () => {
@@ -177,10 +177,10 @@ describe('App', () => {
     expect(results[0].querySelector('mark').textContent).toBe('tulips');
   });
 
-  it('offers Sign Out on the web but never inside a Puter app', async () => {
+  it('offers Sign Out only where there is an account to leave', async () => {
     expect(app.accountItems().some((i) => i.label === 'Sign Out')).toBe(true);
-    const inApp = await mount({ env: 'app' });
-    expect(inApp.app.accountItems().some((i) => i.label === 'Sign Out')).toBe(false);
+    app.onSignOut = null;
+    expect(app.accountItems().some((i) => i.label === 'Sign Out')).toBe(false);
   });
 
   it('disables text commands until there is a caret', () => {

@@ -4,6 +4,7 @@ import { sanitizeHtml, safeUrl, htmlToText } from '../lib/sanitize.js';
 import { formatPageDate, formatPageTime } from '../lib/dates.js';
 import { Emitter } from '../lib/emitter.js';
 import { modKey } from '../lib/platform.js';
+import { openExternal } from '../lib/native.js';
 import { PAGE_COLORS } from '../data/colors.js';
 import { History, snapshotOf, applySnapshot } from './history.js';
 import { hydrate, serialize, fileSpan } from './embeds.js';
@@ -862,7 +863,7 @@ export class PageEditor extends Emitter {
       const href = link.getAttribute('href');
       const internal = href.match(/^#(page|section)=([\w-]+)/);
       if (internal) this.emit('navigate', { kind: internal[1], id: internal[2] });
-      else if (safeUrl(href)) window.open(href, '_blank', 'noopener,noreferrer');
+      else if (safeUrl(href)) openExternal(href);
     }
   }
 
@@ -1039,13 +1040,6 @@ export class PageEditor extends Emitter {
       const p = this.pagePoint({ clientX, clientY });
       this.createOutlineAt(p.x, p.y);
     }
-  }
-
-  /** Files dropped from elsewhere than the browser (a Puter folder), at the point they were dropped. */
-  async dropFiles(files, point) {
-    if (this.readOnly || !this.page) return;
-    this.placeDrop(point);
-    await this.insertFiles(files);
   }
 
   nextFreeY() {

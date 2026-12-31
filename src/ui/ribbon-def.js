@@ -26,7 +26,6 @@ export const RIBBON_TABS = [
       { label: 'Styles', items: [{ gallery: 'styles', rows: 2, visible: 6 }] },
       { label: 'Tags', items: [{ cmd: 'todo', size: 'big' }, { gallery: 'tags', visible: 6 }, { cmd: 'findTags', size: 'big' }] },
       { label: 'Voice', items: [{ cmd: 'dictate', size: 'big' }] },
-      { label: 'Assist', items: [{ cmd: 'assist', size: 'big' }] },
       { label: 'Email', items: [{ cmd: 'emailPage', size: 'big' }] },
     ],
   },
@@ -35,8 +34,8 @@ export const RIBBON_TABS = [
     label: 'Insert',
     groups: [
       { label: 'Tables', items: [{ cmd: 'insertTable', size: 'big', dropdown: true }] },
-      { label: 'Files', items: [{ cmd: 'insertFile', size: 'big', split: true }, { cmd: 'insertPrintout', size: 'big' }] },
-      { label: 'Images', items: [{ cmd: 'insertPicture', size: 'big', split: true }, { cmd: 'insertScreenshot', size: 'big' }] },
+      { label: 'Files', items: [{ cmd: 'insertFile', size: 'big' }, { cmd: 'insertPrintout', size: 'big' }] },
+      { label: 'Images', items: [{ cmd: 'insertPicture', size: 'big' }, { cmd: 'insertScreenshot', size: 'big' }] },
       { label: 'Links', items: [{ cmd: 'insertLink', size: 'big' }] },
       { label: 'Symbols', items: [{ cmd: 'insertEquation', size: 'big' }] },
       { label: 'Time Stamp', items: [{ stack: [[{ cmd: 'insertDate', label: true }], [{ cmd: 'insertTime', label: true }], [{ cmd: 'insertDateTime', label: true }]] }] },
@@ -95,7 +94,7 @@ export function fileMenu(app) {
     { label: 'New Section Group', icon: 'sectionGroup', run: () => app.runCommand('newSectionGroup') },
     { label: 'New Notebook...', icon: 'notebook', run: () => app.runCommand('newNotebook') },
     { type: 'sep' },
-    { label: 'Import', icon: 'upload', submenu: () => app.commands.get('import').menu(app) },
+    { label: 'Import...', icon: 'upload', run: () => app.runCommand('import') },
     { label: 'Export', icon: 'download', submenu: () => app.commands.get('export').menu(app) },
     { label: 'Share...', icon: 'share', disabled: !app.editor?.page, run: () => app.runCommand('share') },
     { label: 'Print...', icon: 'print', shortcut: 'Mod+P', disabled: !app.editor?.page, run: () => app.runCommand('print') },
@@ -106,6 +105,6 @@ export function fileMenu(app) {
     { label: 'Theme', icon: app.commands.get('theme').dynamicIcon(), submenu: () => app.commands.get('theme').menu(app) },
     { type: 'sep' },
     { label: 'Keyboard Shortcuts', icon: 'keyboard', shortcut: 'Mod+Shift+Slash', run: () => app.runCommand('shortcuts') },
-    { label: 'About Notes', icon: 'info', run: () => app.runCommand('about') },
+    { label: 'About Nebula Notes', icon: 'info', run: () => app.runCommand('about') },
   ];
 }

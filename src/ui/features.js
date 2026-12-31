@@ -2,6 +2,8 @@ import { h, announce, escapeHtml, debounce } from '../lib/dom.js';
 import { icon } from '../lib/icons.js';
 import { uid } from '../lib/ids.js';
 import { shortcutLabel } from '../lib/platform.js';
+import { isNative, openExternal, saveNative } from '../lib/native.js';
+import { SOURCE_URL } from '../lib/app-info.js';
 import { toLocalInput } from '../lib/dates.js';
 import { sanitizeHtml, safeUrl, htmlToText } from '../lib/sanitize.js';
 import { htmlToMarkdown, markdownToHtml } from '../lib/markdown.js';
@@ -183,33 +185,6 @@ async function printout(app, file, range) {
   }
 }
 
-/** Inserts pictures or attachments picked from the user's Puter files. */
-export async function pickFromCloud(app, { accept = '*/*', attach = false } = {}) {
-  const picker = app.cloudPicker();
-  if (!picker) return;
-  app.editor.ensureCaret();
-  const range = currentRange()?.cloneRange();
-  let picked;
-  try {
-    picked = await picker({ multiple: true, accept });
-  } catch {
-    return;
-  }
-  const items = [].concat(picked || []);
-  for (const item of items) {
-    try {
-      const blob = await item.read();
-      const file = new File([blob], item.name || 'file', { type: blob.type || '' });
-      if (range) app.editor.lastRange = range;
-      app.editor.restoreRange();
-      if (!attach && (file.type.startsWith('image/') || /\.(png|jpe?g|gif|webp|bmp)$/i.test(file.name))) await app.editor.insertImage(file);
-      else await app.editor.insertAttachment(file);
-    } catch (err) {
-      toast(`Couldn't insert ${item.name || 'the file'}: ${err?.message || 'read failed'}`, { kind: 'error' });
-    }
-  }
-}
-
 export async function insertScreenshot(app) {
   app.editor.ensureCaret();
   const range = currentRange()?.cloneRange();
@@ -259,6 +234,10 @@ export async function openAttachment(app, data) {
     const blob = await app.store.assetBlob(data.asset);
     if (!blob) {
       toast("This attachment couldn't be found.", { kind: 'error' });
+      return;
+    }
+    if (isNative()) {
+      download(data.name || 'attachment', blob);
       return;
     }
     const view = viewType(data.type || blob.type || '');
@@ -921,7 +900,8 @@ export function emailPage(app) {
   app.editor.flush();
   const { url, truncated } = mailtoForPage(page);
   if (truncated) toast('This page is too long for an email link, so only its beginning is in the message. Export the page to send all of it.', { duration: 8000 });
-  window.location.href = url;
+  if (isNative()) openExternal(url);
+  else window.location.href = url;
 }
 
 // Mail apps and browsers drop or refuse mailto: links much longer than
@@ -949,6 +929,10 @@ export function mailtoForPage(page) {
 }
 
 function download(name, blob) {
+  if (isNative()) {
+    saveNative(name, blob).then((saved) => saved && toast(`Saved ${name}`), (err) => toast(`Couldn't save ${name}: ${err}`, { kind: 'error' }));
+    return;
+  }
   const url = URL.createObjectURL(blob);
   const a = h('a', { href: url, download: name });
   document.body.append(a);
@@ -1143,7 +1127,7 @@ export async function importBackup(app, backup) {
   return nb;
 }
 
-/** The files Import takes, from this device or from Puter: Markdown, HTML, text and notebook backups. */
+/** The files Import takes: Markdown, HTML, text and notebook backups. */
 const IMPORT_EXTENSIONS = '.md,.markdown,.txt,.html,.htm,.json';
 export const isImportable = (name) => /\.(md|markdown|txt|html?|json)$/i.test(String(name || ''));
 
@@ -1209,108 +1193,6 @@ export async function importFileList(app, files) {
   return count;
 }
 
-// ------------------------------------------------------------ Puter files
-
-const isDriveDir = (it) => Boolean(it.is_dir || it.isDir || it.isDirectory || it.fsentry_is_dir);
-const driveName = (it) => it.name || it.path.replace(/\/+$/, '').split('/').pop();
-const PICTURE_TYPES = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', bmp: 'image/bmp' };
-
-/**
- * The files among entries of the Puter drive (launch items, picked files or
- * a drop from a desktop folder). Folders are left out, with a word when there
- * is nothing else.
- */
-function driveFiles(given) {
-  const all = [].concat(given || []).filter((it) => it && typeof it === 'object');
-  const files = all.filter((it) => typeof it.path === 'string' && it.path && !isDriveDir(it));
-  if (!files.length && all.some(isDriveDir)) toast("Folders can't be opened. Open the files inside instead.", { kind: 'error' });
-  return files;
-}
-
-/** A drive entry's contents as a File. Picture types the drive leaves out come from the name, as the page shows pictures by type. */
-export async function readDriveFile(it, name = driveName(it)) {
-  // Launch items and picked files can read themselves; dropped entries are plain records.
-  const blob = typeof it.read === 'function' ? await it.read() : await puter.fs.read(it.path);
-  const type = blob.type || PICTURE_TYPES[name.split('.').pop().toLowerCase()] || '';
-  return new File([blob], name, { type });
-}
-
-const readError = (err) => err?.message || err?.error?.message || 'the file could not be read';
-
-/**
- * Opens Puter files in Notes: double-click, Open with, Import > From Puter
- * and a drop outside the page. Notes keeps its notebooks itself, so a file
- * is imported as File > Import does it.
- */
-export async function openDriveItems(app, given) {
-  const files = [];
-  for (const it of driveFiles(given)) {
-    const name = driveName(it);
-    if (!isImportable(name)) {
-      toast(`${name} can't be opened in Notes. Open a Markdown, HTML or text file, or a notebook backup.`, { kind: 'error' });
-      continue;
-    }
-    try {
-      files.push(await readDriveFile(it, name));
-    } catch (err) {
-      toast(`Couldn't open ${name}: ${readError(err)}`, { kind: 'error' });
-    }
-  }
-  return files.length ? importFileList(app, files) : 0;
-}
-
-/**
- * The files Notes was launched with. Inside Puter the launch stays in the
- * window's address, so a reload hands the same files over again: those were
- * imported already, and are not imported twice.
- */
-export async function openLaunchItems(app, given) {
-  const KEY = 'notes:launched';
-  const keyOf = (it) => `${location.search}|${it?.uid || it?.id || it?.path}`;
-  let seen = [];
-  try {
-    seen = JSON.parse(sessionStorage.getItem(KEY) || '[]');
-  } catch {
-    /* storage blocked: every launch is new */
-  }
-  const items = [].concat(given || []).filter((it) => !seen.includes(keyOf(it)));
-  try {
-    sessionStorage.setItem(KEY, JSON.stringify([...seen, ...items.map(keyOf)].slice(-50)));
-  } catch {
-    /* as above */
-  }
-  return items.length ? openDriveItems(app, items) : 0;
-}
-
-/** Import > From Puter: Puter's Open dialog. */
-export async function importFromCloud(app) {
-  const picker = app.cloudPicker();
-  if (!picker) return 0;
-  let picked;
-  try {
-    picked = await picker({ multiple: true, accept: IMPORT_EXTENSIONS });
-  } catch {
-    return 0;
-  }
-  return openDriveItems(app, picked);
-}
-
-/** Puter files dropped on the page go into it as files dropped from this device do: pictures shown, other files attached. */
-export async function dropDriveItems(app, given, point) {
-  const page = app.editor.page;
-  const files = [];
-  for (const it of driveFiles(given)) {
-    const name = driveName(it);
-    try {
-      files.push(await readDriveFile(it, name));
-    } catch (err) {
-      toast(`Couldn't insert ${name}: ${readError(err)}`, { kind: 'error' });
-    }
-  }
-  // The files take a while to read: if another page was opened meanwhile, they must not land on it.
-  if (files.length && app.editor.page === page) await app.editor.dropFiles(files, point);
-}
-
 // ------------------------------------------------------------ share
 
 export function shareDialog(app) {
@@ -1368,18 +1250,21 @@ export function shareDialog(app) {
     title: `Share "${page.title || 'Untitled Page'}"`,
     width: 520,
     body: h('div',
-      h('h3.share-head', 'Read-only link'),
-      h('p.dialog-message', 'Create a link anyone can open to read this page, without signing in.'),
-      h('div.share-row', expiry, publishBtn, stopBtn),
-      h('div.share-row', linkInput, copyBtn),
-      status,
-      h('h3.share-head', 'Other ways to share'),
+      // Read-only links need a server to hold the published copy; local storage has none.
+      ...(app.store.backend.readURL ? [
+        h('h3.share-head', 'Read-only link'),
+        h('p.dialog-message', 'Create a link anyone can open to read this page, without signing in.'),
+        h('div.share-row', expiry, publishBtn, stopBtn),
+        h('div.share-row', linkInput, copyBtn),
+        status,
+        h('h3.share-head', 'Other ways to share'),
+      ] : []),
       h('div.share-row',
         h('button.btn', { type: 'button', onclick: () => navigator.clipboard?.writeText(pageLink).then(() => toast('Link copied')) }, icon('link', 14), 'Copy Link to Page'),
         h('button.btn', { type: 'button', onclick: () => emailPage(app) }, icon('mail', 14), 'Email Page'),
         h('button.btn', { type: 'button', onclick: (e) => openMenu(e.currentTarget, app.commands.get('export').menu(app), { label: 'Export' }) }, icon('download', 14), 'Export'),
       ),
-      h('p.field-hint', '"Copy Link to Page" opens the page in Notes for you (signed in to your account).'),
+      h('p.field-hint', 'Your notes are stored only on this device, so "Copy Link to Page" works only here. To give someone the page, export it.'),
     ),
     actions: [{ label: 'Done', primary: true }],
   });
@@ -1440,7 +1325,7 @@ export function helpDialog(app) {
       tip('todo', 'Tags', `Mark paragraphs with tags such as To Do (${shortcutLabel('Mod+1')}) and Important (${shortcutLabel('Mod+2')}). Find Tags lists them all.`),
       tip('pen', 'Draw', 'On the Draw tab, pick a pen or highlighter to write by hand. Use Lasso Select to move ink and Insert Space to make room.'),
       tip('search', 'Search', `Press ${shortcutLabel('Mod+E')} to search every notebook, or ${shortcutLabel('Mod+F')} to find on the current page.`),
-      tip('cloud', 'Saved to your cloud', 'Everything saves automatically to your Puter account. Deleted items stay in Deleted Notes for 60 days.'),
+      tip('sync', 'Saved on this device', 'Everything saves automatically on this device. Export a notebook backup to keep a copy elsewhere. Deleted items stay in Deleted Notes for 60 days.'),
     ),
     actions: [{ label: 'Keyboard Shortcuts', run: () => setTimeout(() => app.shortcutsDialog()) }, { label: 'Close', primary: true }],
   });
@@ -1448,12 +1333,13 @@ export function helpDialog(app) {
 
 export function aboutDialog() {
   openDialog({
-    title: 'About Notes',
+    title: 'About Nebula Notes',
     width: 440,
     body: h('div.about',
       h('img', { src: './favicon.svg', alt: '', width: 56, height: 56 }),
-      h('p', h('strong', 'Notes'), ' is a free-form digital notebook. Your notebooks are stored as files in your own Puter cloud storage.'),
-      h('p.field-hint', 'Built with Puter.js. Icons from Lucide (ISC license). Ink smoothing by perfect-freehand (MIT license). Equations by Temml (MIT license). PDF printouts by pdf.js (Apache-2.0 license).'),
+      h('p', h('strong', 'Nebula Notes'), ' is a free-form digital notebook by Nebula Systems, part of Nebula Office. Your notebooks are stored on this device.'),
+      h('p', h('a', { href: SOURCE_URL, onclick: (e) => { e.preventDefault(); openExternal(SOURCE_URL); } }, 'Source code')),
+      h('p.field-hint', 'Free software under the GNU AGPL v3, based on Notes from The Everything Project by Puter Technologies Inc. Icons from Lucide (ISC license). Ink smoothing by perfect-freehand (MIT license). Equations by Temml (MIT license). PDF printouts by pdf.js (Apache-2.0 license).'),
     ),
     actions: [{ label: 'Close', primary: true }],
   });

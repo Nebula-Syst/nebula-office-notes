@@ -1,5 +1,6 @@
 import { h } from '../lib/dom.js';
 import { icon, hasIcon } from '../lib/icons.js';
+import { isNative } from '../lib/native.js';
 import { FONT_COLORS, HIGHLIGHT_COLORS, PAGE_COLORS } from '../data/colors.js';
 import { TAGS, TAG_BY_ID } from '../data/tags.js';
 import * as fmt from '../editor/format.js';
@@ -138,18 +139,10 @@ export function buildCommands() {
     },
     {
       id: 'insertFile', label: 'Attach File', short: 'File', icon: 'file', desc: 'Attach a file to the page.', enabled: editable, run: (app) => app.pickFiles({ attach: true }),
-      menu: (app) => [
-        { label: 'From This Device...', icon: 'upload', run: () => app.pickFiles({ attach: true }) },
-        { label: 'From Puter...', icon: 'cloud', disabled: !app.cloudPicker(), run: () => app.pickFromCloud({ attach: true }) },
-      ],
     },
     { id: 'insertPrintout', label: 'File Printout', short: 'Printout', icon: 'printout', desc: 'Insert the pages of a PDF as pictures, with the file attached.', enabled: editable, run: (app) => app.insertPrintout() },
     {
-      id: 'insertPicture', label: 'Pictures', short: 'Picture', icon: 'picture', desc: 'Insert pictures from your device or your Puter files.', enabled: editable, run: (app) => app.pickFiles({ accept: 'image/*' }),
-      menu: (app) => [
-        { label: 'From This Device...', icon: 'upload', run: () => app.pickFiles({ accept: 'image/*' }) },
-        { label: 'From Puter...', icon: 'cloud', disabled: !app.cloudPicker(), run: () => app.pickFromCloud({ accept: 'image/*' }) },
-      ],
+      id: 'insertPicture', label: 'Pictures', short: 'Picture', icon: 'picture', desc: 'Insert pictures from your device.', enabled: editable, run: (app) => app.pickFiles({ accept: 'image/*' }),
     },
     { id: 'insertScreenshot', label: 'Screenshot', icon: 'screenshot', desc: 'Capture a window or screen and insert it.', enabled: (app) => editable(app) && Boolean(navigator.mediaDevices?.getDisplayMedia), run: (app) => app.insertScreenshot() },
     { id: 'insertLink', label: 'Link', icon: 'link', key: 'Mod+K', desc: 'Add a link to a web page, file or another page in your notebooks.', enabled: editable, run: (app) => app.linkDialog() },
@@ -280,7 +273,7 @@ export function buildCommands() {
     { id: 'pageWidth', label: 'Page Width', icon: 'pageWidth', enabled: (app) => Boolean(app.editor?.page), run: (app) => app.editor.fitWidth() },
     { id: 'fullPage', label: 'Full Page View', short: 'Full Page View', icon: 'fullPage', key: 'F11', desc: 'Hide the ribbon and navigation to focus on the page.', active: (app) => app.state.fullPage, run: (app) => app.toggleFullPage() },
     { id: 'switchBackground', label: 'Switch Background', short: 'Switch Background', icon: 'switchBackground', desc: 'Show the page with a light background while the app is dark.', enabled: () => document.documentElement.dataset.themeResolved === 'dark', active: (app) => app.editor?.surface === 'light', run: (app) => app.switchBackground() },
-    { id: 'newWindow', label: 'New Window', icon: 'external', desc: 'Open this page in another window.', enabled: (app) => Boolean(app.state.pageId), run: (app) => app.newWindow() },
+    { id: 'newWindow', label: 'New Window', icon: 'external', desc: 'Open this page in another window.', enabled: (app) => !isNative() && Boolean(app.state.pageId), run: (app) => app.newWindow() },
     {
       id: 'theme', label: 'App Theme', short: 'Theme', icon: 'sun', desc: 'Use light, dark or your system setting.',
       dynamicIcon: () => ({ system: 'monitor', dark: 'moon' }[getTheme()] || 'sun'),
@@ -325,15 +318,11 @@ export function buildCommands() {
     },
     {
       id: 'import', label: 'Import', icon: 'upload', desc: 'Import Markdown, HTML, text or a notebook backup.', run: (app) => app.importFiles(),
-      menu: (app) => [
-        { label: 'From This Device...', icon: 'upload', run: () => app.importFiles() },
-        { label: 'From Puter...', icon: 'cloud', disabled: !app.cloudPicker(), run: () => app.importFromCloud() },
-      ],
     },
     { id: 'share', label: 'Share', icon: 'share', enabled: (app) => Boolean(app.editor?.page), run: (app) => app.shareDialog() },
     { id: 'syncNow', label: 'Sync Now', icon: 'sync', key: 'Mod+S', run: (app) => app.syncNow() },
     { id: 'shortcuts', label: 'Keyboard Shortcuts', icon: 'keyboard', key: 'Mod+Shift+Slash', run: (app) => app.shortcutsDialog() },
-    { id: 'about', label: 'About Notes', icon: 'info', run: (app) => app.aboutDialog() },
+    { id: 'about', label: 'About Nebula Notes', icon: 'info', run: (app) => app.aboutDialog() },
     { id: 'help', label: 'Help', icon: 'question', key: 'F1', run: (app) => app.helpDialog() },
     { id: 'collapseRibbon', label: 'Collapse the Ribbon', icon: 'chevUp', key: 'Mod+F1', run: (app) => app.ribbon.toggleCollapsed() },
     { id: 'tellMe', label: 'Tell Me', icon: 'tellMe', key: 'Alt+Q', run: (app) => app.focusTellMe() },

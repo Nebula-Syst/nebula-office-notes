@@ -1,7 +1,7 @@
 {
-  "name": "notes",
-  "version": "1.0.0",
-  "description": "Notes: a free-form digital notebook on Puter. Notebooks, sections, pages, tags, ink and search, stored in your own cloud.",
+  "name": "nebula-notes",
+  "version": "0.1.0",
+  "description": "Notes: a free-form digital notebook. Notebooks, sections, pages, tags, ink and search, stored on your own device.",
   "type": "module",
   "private": true,
   "license": "AGPL-3.0-only",
@@ -11,19 +11,22 @@
     "preview": "vite preview",
     "test": "vitest run",
     "test:watch": "vitest",
+    "tauri": "tauri",
     "check:licenses": "node tools/check-licenses.mjs",
     "prebuild": "npm run check:licenses"
   },
   "dependencies": {
+    "@tauri-apps/api": "^2.13.0",
     "lucide": "1.47.0",
     "pdfjs-dist": "6.3.289",
     "perfect-freehand": "1.2.3",
     "temml": "0.13.5"
   },
   "devDependencies": {
+    "@tauri-apps/cli": "^2.13.1",
     "axe-core": "4.10.3",
-    "jsdom": "30.0.1",
-    "vite": "8.3.0",
-    "vitest": "5.0.1"
+    "jsdom": "^30.0.1",
+    "vite": "^8.4.6",
+    "vitest": "^5.1.2"
   }
 }
