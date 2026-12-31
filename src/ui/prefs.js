@@ -15,6 +15,7 @@ const DEFAULTS = {
   sectionPages: {},
   pens: null,
   defaultRules: null,
+  autoUpdate: true,
 };
 
 let cache = null;

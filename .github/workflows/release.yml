@@ -43,7 +43,7 @@ jobs:
             args: --bundles nsis
           - name: macos
             os: macos-15
-            args: --bundles dmg --target universal-apple-darwin
+            args: --bundles app,dmg --target universal-apple-darwin
           - name: linux
             os: ubuntu-22.04
             args: --bundles deb,appimage
@@ -71,14 +71,23 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: cargo test --workspace --locked
-      - run: npx tauri build ${{ matrix.args }}
+      - run: npx tauri build ${{ matrix.args }} --config '{"bundle":{"createUpdaterArtifacts":true}}'
+        env:
+          # Signs the updates. The app only installs what this key signed.
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ''
       # Names without the version, so releases/latest/download/<name> always works.
       - name: Collect installers
         run: |
           mkdir out
-          find target -path '*/release/bundle/*' -type f \( -name '*-setup.exe' -o -name '*.dmg' -o -name '*.deb' -o -name '*.AppImage' \) | while read -r f; do
+          find target -path '*/release/bundle/*' -type f \( -name '*-setup.exe' -o -name '*.dmg' -o -name '*.deb' -o -name '*.AppImage' -o -name '*.app.tar.gz' -o -name '*.sig' \) | while read -r f; do
             case "$f" in
+              *.deb.sig) ;;
+              *-setup.exe.sig) cp "$f" out/nebula-office-notes-windows-x64-setup.exe.sig ;;
+              *.app.tar.gz.sig) cp "$f" out/nebula-office-notes-macos-universal.app.tar.gz.sig ;;
+              *.AppImage.sig) cp "$f" out/nebula-office-notes-linux-x64.AppImage.sig ;;
               *-setup.exe) cp "$f" out/nebula-office-notes-windows-x64-setup.exe ;;
+              *.app.tar.gz) cp "$f" out/nebula-office-notes-macos-universal.app.tar.gz ;;
               *.dmg) cp "$f" out/nebula-office-notes-macos-universal.dmg ;;
               *.deb) cp "$f" out/nebula-office-notes-linux-x64.deb ;;
               *.AppImage) cp "$f" out/nebula-office-notes-linux-x64.AppImage ;;
@@ -101,13 +110,16 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
+      - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
           path: out
           merge-multiple: true
       - name: Publish the release
         run: |
+          node scripts/update-manifest.mjs out "$GITHUB_REF_NAME"
           cd out
+          rm *.sig
           sha256sum nebula-office-notes-* > SHA256SUMS.txt
           case "$GITHUB_REF_NAME" in *-*) pre=--prerelease ;; *) pre= ;; esac
           # A draft until every file is up, so nobody finds a release half done.

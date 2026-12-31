@@ -4,6 +4,7 @@ import { memoryBackend } from '../src/data/backend.js';
 import { nativeBackend } from '../src/data/native-backend.js';
 import { onNativeClose, openExternal, showNativeWindow } from '../src/lib/native.js';
 import { Dictation } from '../src/ui/dictation.js';
+import { startUpdates, setAutoUpdate } from '../src/ui/updates.js';
 import { App } from '../src/ui/app.js';
 
 /** Stands in for the Rust side: the same commands over a Map of files. */
@@ -113,5 +114,59 @@ describe('Share without a server', () => {
     expect(labels).not.toContain('Create Link');
     expect(labels).toContain('Export');
     app.destroy();
+  });
+});
+
+describe('updates in the desktop app', () => {
+  const names = () => tauri.calls.map(([name]) => name);
+  const settle = () => new Promise((resolve) => setTimeout(resolve));
+  let next;
+  beforeEach(() => {
+    next = '9.9.9';
+    vi.spyOn(globalThis, 'setInterval').mockReturnValue(0);
+    const { invoke } = window.__TAURI_INTERNALS__;
+    window.__TAURI_INTERNALS__.invoke = async (cmd, ...rest) => {
+      await invoke(cmd, ...rest);
+      if (cmd !== 'update_download') return undefined;
+      if (next instanceof Error) throw next;
+      return next;
+    };
+  });
+  afterEach(async () => {
+    await setAutoUpdate(false);
+    next = null;
+    await setAutoUpdate(true);
+    document.querySelectorAll('.toast').forEach((el) => el.remove());
+  });
+
+  it('offers to restart, and saves first', async () => {
+    let mayRestart = false;
+    startUpdates(async () => mayRestart);
+    await settle();
+    const button = document.querySelector('.toast-action');
+    expect(document.querySelector('.toast').textContent).toContain('9.9.9');
+    button.click();
+    await settle();
+    expect(names()).not.toContain('update_restart');
+    mayRestart = true;
+    button.click();
+    await settle();
+    expect(names()).toContain('update_restart');
+  });
+
+  it('says nothing when it is up to date or offline', async () => {
+    for (const answer of [null, new Error('offline')]) {
+      next = answer;
+      await setAutoUpdate(true);
+    }
+    expect(document.querySelector('.toast')).toBeNull();
+  });
+
+  it('neither checks nor installs once turned off', async () => {
+    await setAutoUpdate(false);
+    expect(names()).toEqual(['update_discard']);
+    startUpdates(async () => true);
+    await settle();
+    expect(names()).not.toContain('update_download');
   });
 });
