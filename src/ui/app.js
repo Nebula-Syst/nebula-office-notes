@@ -2,7 +2,7 @@ import { h, announce, debounce } from '../lib/dom.js';
 import { icon } from '../lib/icons.js';
 import { matchShortcut, modKey, shortcutLabel } from '../lib/platform.js';
 import { isNative } from '../lib/native.js';
-import { APP_NAME } from '../lib/app-info.js';
+import { SHORT_NAME } from '../lib/app-info.js';
 import { SECTION_COLORS } from '../data/colors.js';
 import { PageEditor } from '../editor/page-editor.js';
 import { queryFormat, FONTS, SIZES, setFontName, setFontSize, setColor, setHighlight, DEFAULT_SIZE } from '../editor/format.js';
@@ -117,7 +117,7 @@ export class App {
     this.titlebar = h('header.titlebar', { role: 'banner' },
       h('div.titlebar-start',
         this.mobileBack,
-        h('div.app-mark', h('img', { src: './favicon.svg', alt: '' }), h('span', APP_NAME)),
+        h('div.app-mark', h('img', { src: './favicon.svg', alt: '' }), h('span', SHORT_NAME)),
         h('span.desktop-only', { style: { display: 'contents' } }, this.undoBtn, this.redoBtn, moreBtn),
       ),
       this.titleText,
@@ -214,7 +214,7 @@ export class App {
     items.push(
       { label: 'Theme', icon: this.commands.get('theme').dynamicIcon(), submenu: () => this.commands.get('theme').menu(this) },
       { label: 'Keyboard Shortcuts', icon: 'keyboard', run: () => this.runCommand('shortcuts') },
-      { label: `About ${APP_NAME}`, icon: 'info', run: () => this.runCommand('about') },
+      { label: `About ${SHORT_NAME}`, icon: 'info', run: () => this.runCommand('about') },
     );
     if (this.onSignOut) {
       items.push({ type: 'sep' }, { label: 'Sign Out', icon: 'logout', run: () => this.signOut() });
@@ -485,7 +485,7 @@ export class App {
   updateTitle() {
     const title = this.currentTitle();
     const nb = this.store.notebook(this.state.notebookId);
-    document.title = this.state.pageId ? `${title} - ${APP_NAME}` : APP_NAME;
+    document.title = this.state.pageId ? `${title} - ${SHORT_NAME}` : SHORT_NAME;
     this.pageHeading.textContent = this.state.pageId ? title : 'Notes';
     if (!this.isPhone()) this.titleText.textContent = nb ? `${title}${this.state.pageId ? ' - ' : ''}${this.state.pageId ? nb.name : ''}` : 'Notes';
     else if (this.root.dataset.mobileView === 'page') this.titleText.textContent = title;

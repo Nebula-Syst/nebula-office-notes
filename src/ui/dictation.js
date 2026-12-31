@@ -1,4 +1,5 @@
 import { announce } from '../lib/dom.js';
+import { isNative } from '../lib/native.js';
 import { toast } from './toast.js';
 import { insertText } from '../editor/format.js';
 import { editableRoot, currentRange } from '../editor/selection.js';
@@ -8,7 +9,9 @@ export class Dictation {
   constructor(app) {
     this.app = app;
     this.Recognition = typeof window !== 'undefined' ? window.SpeechRecognition || window.webkitSpeechRecognition : null;
-    this.supported = Boolean(this.Recognition);
+    // The web engine sends the recording to its maker's speech service. The desktop
+    // app promises that notes stay on the device, so it goes without.
+    this.supported = Boolean(this.Recognition) && !isNative();
     this.active = false;
     this.rec = null;
   }

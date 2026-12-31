@@ -3,7 +3,7 @@
  */
 function open() {
   return new Promise((resolve, reject) => {
-    const req = indexedDB.open('nebula-notes', 1);
+    const req = indexedDB.open('nebula-office-notes', 1);
     req.onupgradeneeded = () => req.result.createObjectStore('files');
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);

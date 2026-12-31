@@ -3,6 +3,7 @@ import { Store } from '../src/data/store.js';
 import { memoryBackend } from '../src/data/backend.js';
 import { nativeBackend } from '../src/data/native-backend.js';
 import { onNativeClose, openExternal } from '../src/lib/native.js';
+import { Dictation } from '../src/ui/dictation.js';
 import { App } from '../src/ui/app.js';
 
 /** Stands in for the Rust side: the same commands over a Map of files. */
@@ -69,6 +70,14 @@ describe('the desktop window', () => {
     onNativeClose(async () => false);
     await window.__nebulaClose();
     expect(tauri.calls.map(([cmd]) => cmd)).toEqual(['close_window', 'keep_window']);
+  });
+
+  it('has no dictation, which would send the recording to a speech service', () => {
+    window.webkitSpeechRecognition = class {};
+    expect(new Dictation({}).supported).toBe(false);
+    delete window.__TAURI_INTERNALS__;
+    expect(new Dictation({}).supported).toBe(true);
+    delete window.webkitSpeechRecognition;
   });
 
   it('hands links to the system instead of opening a window', async () => {

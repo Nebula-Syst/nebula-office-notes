@@ -322,7 +322,7 @@ export function buildCommands() {
     { id: 'share', label: 'Share', icon: 'share', enabled: (app) => Boolean(app.editor?.page), run: (app) => app.shareDialog() },
     { id: 'syncNow', label: 'Sync Now', icon: 'sync', key: 'Mod+S', run: (app) => app.syncNow() },
     { id: 'shortcuts', label: 'Keyboard Shortcuts', icon: 'keyboard', key: 'Mod+Shift+Slash', run: (app) => app.shortcutsDialog() },
-    { id: 'about', label: 'About Nebula Notes', icon: 'info', run: (app) => app.aboutDialog() },
+    { id: 'about', label: 'About Notes', icon: 'info', run: (app) => app.aboutDialog() },
     { id: 'help', label: 'Help', icon: 'question', key: 'F1', run: (app) => app.helpDialog() },
     { id: 'collapseRibbon', label: 'Collapse the Ribbon', icon: 'chevUp', key: 'Mod+F1', run: (app) => app.ribbon.toggleCollapsed() },
     { id: 'tellMe', label: 'Tell Me', icon: 'tellMe', key: 'Alt+Q', run: (app) => app.focusTellMe() },
