@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use nebula_storage::{Entry, Storage};
@@ -11,11 +12,29 @@ use tauri::window::Color;
 use tauri::{AppHandle, Manager, State, WebviewWindow, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
+use tauri_plugin_updater::{Update, UpdaterExt};
 
 /// Set while the page saves before the window closes. A second close request
 /// goes through, so a page that hangs can't keep the window open.
 #[derive(Default)]
 struct Closing(AtomicBool);
+
+/// A newer version, downloaded and waiting for the app to close.
+#[derive(Default)]
+struct NextVersion(Mutex<Option<(Update, Vec<u8>)>>);
+
+impl NextVersion {
+    fn get(&self) -> MutexGuard<'_, Option<(Update, Vec<u8>)>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Installs it, if there is one. On Windows this ends the app: the installer
+    /// replaces it, and opens it again when `restart` is set.
+    fn install(&self, restart: bool) -> tauri_plugin_updater::Result<()> {
+        let Some((update, bytes)) = self.get().take() else { return Ok(()) };
+        update.restart_after_install(restart).install(bytes)
+    }
+}
 
 fn text(err: impl std::fmt::Display) -> String {
     err.to_string()
@@ -94,9 +113,40 @@ fn show_window(window: WebviewWindow, dark: bool) -> Result<(), String> {
     window.set_focus().map_err(text)
 }
 
-/// The page has saved: the window can go.
+/// Downloads the newest release, unless this is it. Returns its version.
 #[tauri::command]
-fn close_window(window: WebviewWindow) -> Result<(), String> {
+async fn update_download(app: AppHandle, next: State<'_, NextVersion>) -> Result<Option<String>, String> {
+    let Some(update) = app.updater().map_err(text)?.check().await.map_err(text)? else { return Ok(None) };
+    let version = update.version.clone();
+    let ready = next.get().as_ref().is_some_and(|(ready, _)| ready.version == version);
+    if !ready {
+        let bytes = update.download(|_, _| {}, || {}).await.map_err(text)?;
+        *next.get() = Some((update, bytes));
+    }
+    Ok(Some(version))
+}
+
+/// Installs the downloaded version now and opens it.
+#[tauri::command(async)]
+fn update_restart(app: AppHandle, next: State<'_, NextVersion>) -> Result<(), String> {
+    next.install(true).map_err(text)?;
+    app.restart()
+}
+
+#[tauri::command]
+fn update_discard(next: State<'_, NextVersion>) {
+    next.get().take();
+}
+
+/// The page has saved: the window can go, and a downloaded version goes in.
+#[tauri::command(async)]
+fn close_window(window: WebviewWindow, next: State<'_, NextVersion>) -> Result<(), String> {
+    if next.get().is_some() {
+        window.hide().map_err(text)?;
+        if let Err(err) = next.install(false) {
+            eprintln!("could not install the update: {err}");
+        }
+    }
     window.destroy().map_err(text)
 }
 
@@ -117,7 +167,9 @@ fn main() {
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(Closing::default())
+        .manage(NextVersion::default())
         .setup(|app| {
             app.manage(Storage::open(app.path().app_data_dir()?.join("notes"))?);
             // A page that fails to load never asks for its window.
@@ -152,6 +204,9 @@ fn main() {
             save_file,
             open_external,
             show_window,
+            update_download,
+            update_restart,
+            update_discard,
             close_window,
             keep_window
         ])

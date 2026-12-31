@@ -49,6 +49,17 @@ git tag v0.2.0 && git push origin v0.2.0
 Para compilar sin publicar: **Actions → Release → Run workflow**. Los instaladores no llevan todavía firma de
 pago, así que Windows y macOS avisan al abrirlos la primera vez.
 
+### Actualizaciones automáticas
+
+La app de escritorio busca versiones nuevas al abrirse y cada 6 horas, las descarga y las instala al cerrarse.
+Lee `latest.json` de la última release, que genera `scripts/update-manifest.mjs`. El paquete `.deb` no se
+actualiza solo; el AppImage sí.
+
+Cada actualización va firmada. La clave privada está en el secreto `TAURI_SIGNING_PRIVATE_KEY` del repositorio y
+la pública en `src-tauri/tauri.conf.json`. **Si se pierde la privada, las apps instaladas no podrán volver a
+actualizarse**: guarda una copia fuera de GitHub. Las versiones con guion, como `v0.3.0-beta.1`, no llegan a
+los usuarios.
+
 ## Estructura
 
 | Ruta | Contenido |

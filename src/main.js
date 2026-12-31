@@ -11,6 +11,7 @@ import { Store } from './data/store.js';
 import { localBackend } from './data/local-backend.js';
 import { App } from './ui/app.js';
 import { confirmDialog } from './ui/dialog.js';
+import { startUpdates } from './ui/updates.js';
 import { APP_NAME } from './lib/app-info.js';
 import { isNative, onNativeClose, showNativeWindow } from './lib/native.js';
 
@@ -68,6 +69,7 @@ async function boot() {
   window.notesApp = app;
   onNativeClose(() => saveBeforeClose(app, store));
   await app.start();
+  startUpdates(() => saveBeforeClose(app, store));
 }
 
 boot();

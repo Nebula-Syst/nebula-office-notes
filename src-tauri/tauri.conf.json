@@ -21,8 +21,25 @@
     "targets": "all",
     "publisher": "Nebula Systems",
     "category": "Productivity",
-    "copyright": "AGPL-3.0-only",
+    "copyright": "Nebula Systems, AGPL-3.0-only",
+    "windows": {
+      "nsis": {
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico",
+        "sidebarImage": "installer/sidebar.bmp",
+        "headerImage": "installer/header.bmp",
+        "languages": ["English", "Spanish", "SpanishInternational"]
+      }
+    },
     "macOS": { "signingIdentity": "-" },
     "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.icns", "icons/icon.ico"]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDUwMjVBNDEwQTRBMzJGNUEKUldSYUw2T2tFS1FsVUlpRWg5UmV6WE02ZkZMUzZDZm1LK3R2ZXMyN2N1UExhMm9uR0JuaEt0TmcK",
+      "requireSignedVersion": true,
+      "endpoints": ["https://github.com/Nebula-Syst/nebula-office-notes/releases/latest/download/latest.json"],
+      "windows": { "installMode": "quiet" }
+    }
   }
 }

@@ -1,3 +1,7 @@
+import { version } from '../../package.json';
+
+export const APP_VERSION = version;
+
 /** The product's full name, where it stands beside other software. */
 export const APP_NAME = 'Nebula Office Notes';
 

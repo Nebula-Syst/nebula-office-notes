@@ -18,6 +18,9 @@ Sections you protect with a password are encrypted. The rest is not.
 
 ## When the app uses the network
 
+- **Updates (desktop only):** the app asks GitHub for a newer version when it opens and every 6 hours, and
+  downloads it. GitHub sees your IP address and the request; nothing about you or your notes is sent. Installing
+  the app turns this on. To turn it off, clear "Update automatically" in Help > About Notes.
 - **Links and email:** opening a link, or choosing Email Page, hands the address or the text of the page to
   your browser or mail app.
 - **Pictures from the web:** a page pasted or imported with pictures from a website loads them from that
