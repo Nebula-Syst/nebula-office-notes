@@ -1,0 +1,15 @@
+[workspace]
+members = ["src-tauri", "crates/nebula-storage"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+repository = "https://github.com/Nebula-Syst/nebula-notes"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true
