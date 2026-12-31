@@ -2,10 +2,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use nebula_storage::{Entry, Storage};
 use percent_encoding::percent_decode_str;
 use tauri::ipc::{InvokeBody, Request, Response};
+use tauri::window::Color;
 use tauri::{AppHandle, Manager, State, WebviewWindow, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
@@ -82,6 +84,16 @@ fn is_external(url: &str) -> bool {
     url.contains(':') && matches!(scheme.as_str(), "http" | "https" | "mailto" | "tel")
 }
 
+/// The page has drawn its first screen. The window starts hidden, because until
+/// then it would be blank white. The colors are `--bg-chrome` in tokens.css.
+#[tauri::command]
+fn show_window(window: WebviewWindow, dark: bool) -> Result<(), String> {
+    let background = if dark { Color(0x1f, 0x1f, 0x1f, 0xff) } else { Color(0xf5, 0xf5, 0xf5, 0xff) };
+    window.set_background_color(Some(background)).map_err(text)?;
+    window.show().map_err(text)?;
+    window.set_focus().map_err(text)
+}
+
 /// The page has saved: the window can go.
 #[tauri::command]
 fn close_window(window: WebviewWindow) -> Result<(), String> {
@@ -108,6 +120,15 @@ fn main() {
         .manage(Closing::default())
         .setup(|app| {
             app.manage(Storage::open(app.path().app_data_dir()?.join("notes"))?);
+            // A page that fails to load never asks for its window.
+            if let Some(window) = app.get_webview_window("main") {
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_secs(5));
+                    if !window.is_visible().unwrap_or(true) {
+                        let _ = window.show();
+                    }
+                });
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -130,6 +151,7 @@ fn main() {
             storage_list,
             save_file,
             open_external,
+            show_window,
             close_window,
             keep_window
         ])

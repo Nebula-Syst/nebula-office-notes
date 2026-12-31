@@ -12,7 +12,7 @@ import { localBackend } from './data/local-backend.js';
 import { App } from './ui/app.js';
 import { confirmDialog } from './ui/dialog.js';
 import { APP_NAME } from './lib/app-info.js';
-import { isNative, onNativeClose } from './lib/native.js';
+import { isNative, onNativeClose, showNativeWindow } from './lib/native.js';
 
 const root = document.getElementById('app');
 applyTheme();
@@ -54,6 +54,7 @@ async function saveBeforeClose(app, store) {
 
 async function boot() {
   loading();
+  showNativeWindow();
   let store;
   try {
     store = new Store(await openBackend());
