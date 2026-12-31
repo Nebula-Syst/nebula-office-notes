@@ -63,6 +63,11 @@ sería otra implementación de ella.
 
 Las notas del escritorio en Windows están en `%APPDATA%\com.nebulasyst.notes\notes`.
 
+## Code signing policy
+
+Consulta [CODE_SIGNING.md](CODE_SIGNING.md) y la [política de privacidad](PRIVACY.md). Los instaladores
+actuales no están firmados.
+
 ## Licencia y procedencia
 
 [GNU AGPL v3](LICENSE). Es una versión modificada de Notes, de
