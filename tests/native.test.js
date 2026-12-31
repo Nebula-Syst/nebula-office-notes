@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { Store } from '../src/data/store.js';
 import { memoryBackend } from '../src/data/backend.js';
 import { nativeBackend } from '../src/data/native-backend.js';
-import { onNativeClose, openExternal } from '../src/lib/native.js';
+import { onNativeClose, openExternal, showNativeWindow } from '../src/lib/native.js';
 import { Dictation } from '../src/ui/dictation.js';
 import { App } from '../src/ui/app.js';
 
@@ -70,6 +70,16 @@ describe('the desktop window', () => {
     onNativeClose(async () => false);
     await window.__nebulaClose();
     expect(tauri.calls.map(([cmd]) => cmd)).toEqual(['close_window', 'keep_window']);
+  });
+
+  it('shows its window in the colors of the theme', () => {
+    const root = document.documentElement;
+    for (const theme of ['dark', 'light']) {
+      root.dataset.themeResolved = theme;
+      showNativeWindow();
+    }
+    delete root.dataset.themeResolved;
+    expect(tauri.calls).toEqual([['show_window', { dark: true }], ['show_window', { dark: false }]]);
   });
 
   it('has no dictation, which would send the recording to a speech service', () => {

@@ -15,6 +15,12 @@ export async function saveNative(name, blob) {
   return invoke('save_file', new Uint8Array(await blob.arrayBuffer()), { headers: { name: encodeURIComponent(name) } });
 }
 
+/** Shows the desktop window, which stays hidden until there is something to see. */
+export function showNativeWindow() {
+  if (!isNative()) return;
+  invoke('show_window', { dark: document.documentElement.dataset.themeResolved === 'dark' }).catch((err) => console.error(err));
+}
+
 /**
  * The desktop window asks before it closes: `save` writes what is pending and
  * resolves true when the window may go.
