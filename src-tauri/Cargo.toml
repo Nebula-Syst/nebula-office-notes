@@ -1,0 +1,18 @@
+[package]
+name = "nebula-notes"
+description = "Nebula Notes desktop app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+nebula-storage = { path = "../crates/nebula-storage" }
+percent-encoding = "2"
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+tauri-plugin-single-instance = "2"
