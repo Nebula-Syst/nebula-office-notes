@@ -34,6 +34,21 @@ npm run build
 cargo test --workspace
 ```
 
+## Publicar una versión
+
+GitHub compila y publica los instaladores de Windows, macOS y Linux al subir un tag. La versión se sube antes
+en `package.json` y en `Cargo.toml`; si el tag no coincide, la publicación se detiene.
+
+```sh
+npm version 0.2.0 --no-git-tag-version   # y la misma en [workspace.package] de Cargo.toml
+cargo check                              # actualiza Cargo.lock
+git commit -am "chore: release 0.2.0" && git push
+git tag v0.2.0 && git push origin v0.2.0
+```
+
+Para compilar sin publicar: **Actions → Release → Run workflow**. Los instaladores no llevan todavía firma de
+pago, así que Windows y macOS avisan al abrirlos la primera vez.
+
 ## Estructura
 
 | Ruta | Contenido |

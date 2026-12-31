@@ -1,0 +1,115 @@
+name: Release
+
+# A tag such as v0.2.0 builds every installer and publishes the release.
+# Run by hand, it builds the same installers as artifacts and publishes nothing.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - name: The tag matches the app's version
+        run: |
+          app=$(node -p "require('./package.json').version")
+          rust=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          echo "package.json $app, Cargo.toml $rust, ref $GITHUB_REF_NAME"
+          [ "$app" = "$rust" ]
+          [ "$GITHUB_REF_TYPE" != tag ] || [ "$GITHUB_REF_NAME" = "v$app" ]
+      - run: npm ci
+      - run: npm test
+
+  build:
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows
+            os: windows-latest
+            args: --bundles nsis
+          - name: macos
+            os: macos-15
+            args: --bundles dmg --target universal-apple-darwin
+          - name: linux
+            os: ubuntu-22.04
+            args: --bundles deb,appimage
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - name: Rust
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          if [ "$RUNNER_OS" = macOS ]; then rustup target add aarch64-apple-darwin x86_64-apple-darwin; fi
+      - name: Linux libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev patchelf
+      - run: npm ci
+      - run: npm run build
+      - run: cargo test --workspace --locked
+      - run: npx tauri build ${{ matrix.args }}
+      # Names without the version, so releases/latest/download/<name> always works.
+      - name: Collect installers
+        run: |
+          mkdir out
+          find target -path '*/release/bundle/*' -type f \( -name '*-setup.exe' -o -name '*.dmg' -o -name '*.deb' -o -name '*.AppImage' \) | while read -r f; do
+            case "$f" in
+              *-setup.exe) cp "$f" out/nebula-notes-windows-x64-setup.exe ;;
+              *.dmg) cp "$f" out/nebula-notes-macos-universal.dmg ;;
+              *.deb) cp "$f" out/nebula-notes-linux-x64.deb ;;
+              *.AppImage) cp "$f" out/nebula-notes-linux-x64.AppImage ;;
+            esac
+          done
+          ls -l out
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.name }}
+          path: out/*
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: out
+          merge-multiple: true
+      - name: Publish the release
+        run: |
+          cd out
+          sha256sum nebula-notes-* > SHA256SUMS.txt
+          case "$GITHUB_REF_NAME" in *-*) pre=--prerelease ;; *) pre= ;; esac
+          # A draft until every file is up, so nobody finds a release half done.
+          gh release create "$GITHUB_REF_NAME" --verify-tag --draft $pre --title "Nebula Notes ${GITHUB_REF_NAME#v}" --generate-notes *
+          gh release edit "$GITHUB_REF_NAME" --draft=false
