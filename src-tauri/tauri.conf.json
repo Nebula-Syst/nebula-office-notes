@@ -27,7 +27,7 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "PENDING",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDUwMjVBNDEwQTRBMzJGNUEKUldSYUw2T2tFS1FsVUlpRWg5UmV6WE02ZkZMUzZDZm1LK3R2ZXMyN2N1UExhMm9uR0JuaEt0TmcK",
       "requireSignedVersion": true,
       "endpoints": ["https://github.com/Nebula-Syst/nebula-office-notes/releases/latest/download/latest.json"],
       "windows": { "installMode": "quiet" }
