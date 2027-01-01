@@ -1,0 +1,4 @@
+# The library for phones exports nothing on a desktop, and MinGW then tries to
+# export every symbol, which is more than a DLL can hold.
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-C", "link-arg=-Wl,--exclude-all-symbols"]

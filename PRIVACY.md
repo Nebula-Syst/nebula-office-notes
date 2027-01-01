@@ -1,6 +1,6 @@
 # Privacy policy
 
-*Applies to Nebula Office Notes for desktop and web. Last changed on 31 December 2026.*
+*Applies to Nebula Office Notes for desktop, mobile and web. Last changed on 1 January 2027.*
 
 Nebula Office Notes has no accounts, no servers, no analytics and no advertising. Nebula Systems does not receive
 your notes or any other data from the app.
@@ -12,6 +12,8 @@ the user or the person installing or operating it.**
 
 - **Desktop:** as files in your user's application data folder. On Windows,
   `%APPDATA%\com.nebulasyst.office.notes\notes`.
+- **Android and iOS:** in the app's own storage, which other apps can't read. Uninstalling the app deletes them.
+  Android may include them in the device's own backup, if you have it on.
 - **Web:** in the storage of the browser you use (IndexedDB). Clearing the site's data deletes them.
 
 Sections you protect with a password are encrypted. The rest is not.
@@ -26,7 +28,7 @@ Sections you protect with a password are encrypted. The rest is not.
 - **Pictures from the web:** a page pasted or imported with pictures from a website loads them from that
   website, which can see your IP address.
 - **Dictation (web only):** if you turn it on, your browser may send the recording to its maker's speech
-  service. The desktop app has no dictation.
+  service. The desktop and mobile apps have no dictation.
 - **Installing on Windows:** if your PC lacks Microsoft Edge WebView2, the installer downloads it from Microsoft.
 
 ## Contact

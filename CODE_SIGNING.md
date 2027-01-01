@@ -1,6 +1,6 @@
 # Code signing policy
 
-**Status:** the installers are not signed yet. We plan to apply to the SignPath Foundation, which signs open
+**Status:** the Android app is signed with Nebula Office's own key. The installers are not signed yet. We plan to apply to the SignPath Foundation, which signs open
 source projects for free. This page describes how releases are built and who approves them.
 
 ## Builds

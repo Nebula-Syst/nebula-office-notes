@@ -6,7 +6,7 @@ import './styles/page.css';
 import './styles/features.css';
 import { h } from './lib/dom.js';
 import { icon } from './lib/icons.js';
-import { applyTheme } from './ui/prefs.js';
+import { applyTheme, onThemeChange, resolvedTheme } from './ui/prefs.js';
 import { Store } from './data/store.js';
 import { localBackend } from './data/local-backend.js';
 import { App } from './ui/app.js';
@@ -14,9 +14,13 @@ import { confirmDialog } from './ui/dialog.js';
 import { startUpdates } from './ui/updates.js';
 import { APP_NAME } from './lib/app-info.js';
 import { isNative, onNativeClose, showNativeWindow } from './lib/native.js';
+import { followScreen, isMobileApp, onBackButton, setScreenTheme } from './lib/mobile.js';
 
 const root = document.getElementById('app');
 applyTheme();
+followScreen();
+setScreenTheme(resolvedTheme() === 'dark');
+onThemeChange((theme) => setScreenTheme(theme === 'dark'));
 
 function screen(...children) {
   root.removeAttribute('aria-busy');
@@ -55,7 +59,7 @@ async function saveBeforeClose(app, store) {
 
 async function boot() {
   loading();
-  showNativeWindow();
+  if (!isMobileApp()) showNativeWindow();
   let store;
   try {
     store = new Store(await openBackend());
@@ -68,6 +72,7 @@ async function boot() {
   const app = new App(root, { store });
   window.notesApp = app;
   onNativeClose(() => saveBeforeClose(app, store));
+  onBackButton(() => app.goBack());
   await app.start();
   startUpdates(() => saveBeforeClose(app, store));
 }

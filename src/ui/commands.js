@@ -1,6 +1,7 @@
 import { h } from '../lib/dom.js';
 import { icon, hasIcon } from '../lib/icons.js';
 import { isNative } from '../lib/native.js';
+import { printPage } from '../lib/mobile.js';
 import { FONT_COLORS, HIGHLIGHT_COLORS, PAGE_COLORS } from '../data/colors.js';
 import { TAGS, TAG_BY_ID } from '../data/tags.js';
 import * as fmt from '../editor/format.js';
@@ -301,7 +302,7 @@ export function buildCommands() {
     { id: 'findOnPage', label: 'Find on Page', icon: 'search', key: 'Mod+F', enabled: (app) => Boolean(app.editor?.page), run: (app) => app.find.open() },
     { id: 'undo', label: 'Undo', icon: 'undo', key: 'Mod+Z', enabled: (app) => Boolean(app.editor?.history.canUndo() || app.editor?.commitSoon.pending()), run: (app) => app.editor.undo() },
     { id: 'redo', label: 'Redo', icon: 'redo', key: 'Mod+Y', enabled: (app) => Boolean(app.editor?.history.canRedo()), run: (app) => app.editor.redo() },
-    { id: 'print', label: 'Print', icon: 'print', key: 'Mod+P', enabled: (app) => Boolean(app.editor?.page), run: () => window.print() },
+    { id: 'print', label: 'Print', icon: 'print', key: 'Mod+P', enabled: (app) => Boolean(app.editor?.page), run: (app) => printPage(app.editor.page?.title) },
     {
       id: 'export', label: 'Export', icon: 'download', enabled: (app) => Boolean(app.store),
       menu: (app) => [
@@ -309,7 +310,7 @@ export function buildCommands() {
         { label: 'Web Page (.html)', icon: 'globe', disabled: !app.state.pageId, run: () => app.exportPage('html') },
         { label: 'Markdown (.md)', icon: 'fileText', disabled: !app.state.pageId, run: () => app.exportPage('md') },
         { label: 'Plain Text (.txt)', icon: 'fileGeneric', disabled: !app.state.pageId, run: () => app.exportPage('txt') },
-        { label: 'PDF (Print)', icon: 'print', disabled: !app.state.pageId, run: () => window.print() },
+        { label: 'PDF (Print)', icon: 'print', disabled: !app.state.pageId, run: () => printPage(app.editor.page?.title) },
         { type: 'sep' },
         { type: 'header', label: 'Backup' },
         { label: 'Export Section (.html)', icon: 'download', disabled: !app.state.sectionId, run: () => app.exportSection() },

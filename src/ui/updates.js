@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { isNative } from '../lib/native.js';
+import { isMobileApp } from '../lib/mobile.js';
 import { prefs, setPref } from './prefs.js';
 import { toast } from './toast.js';
 
@@ -32,7 +33,8 @@ async function restart() {
 
 /** Keeps the desktop app up to date. `saveFirst` resolves true when it may restart. */
 export function startUpdates(saveFirst) {
-  if (!isNative()) return;
+  // On a phone the system installs apps, not the app itself.
+  if (!isNative() || isMobileApp()) return;
   save = saveFirst;
   check();
   setInterval(check, CHECK_EVERY);

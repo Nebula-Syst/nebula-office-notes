@@ -3,7 +3,8 @@ import { icon } from '../lib/icons.js';
 import { uid } from '../lib/ids.js';
 import { shortcutLabel } from '../lib/platform.js';
 import { isNative, openExternal, saveNative } from '../lib/native.js';
-import { prefs } from './prefs.js';
+import { isMobileApp, setScreenTheme } from '../lib/mobile.js';
+import { prefs, resolvedTheme } from './prefs.js';
 import { setAutoUpdate } from './updates.js';
 import { APP_NAME, APP_VERSION, SOURCE_URL } from '../lib/app-info.js';
 import { toLocalInput } from '../lib/dates.js';
@@ -754,6 +755,7 @@ export function openReader(app) {
   const overlay = h('div.reader', { role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Immersive Reader' });
   const apply = () => {
     overlay.dataset.theme = settings.theme;
+    setScreenTheme(settings.theme === 'dark');
     overlay.dataset.font = settings.font;
     overlay.classList.toggle('wide-spacing', settings.spacing);
     overlay.style.setProperty('--reader-size', `${settings.size}px`);
@@ -822,6 +824,7 @@ export function openReader(app) {
   const close = () => {
     stopSpeech();
     overlay.remove();
+    setScreenTheme(resolvedTheme() === 'dark');
     document.removeEventListener('keydown', onKey, true);
     app.reader = null;
     app.editor.restoreRange() || app.editor.scroller.focus();
@@ -1346,7 +1349,7 @@ export function aboutDialog() {
       h('img', { src: './favicon.svg', alt: '', width: 56, height: 56 }),
       h('p', h('strong', APP_NAME), ' is a free-form digital notebook by Nebula Systems. Your notebooks are stored on this device.'),
       h('p', `Version ${APP_VERSION}`),
-      isNative() ? autoUpdateField() : null,
+      isNative() && !isMobileApp() ? autoUpdateField() : null,
       h('p', h('a', { href: SOURCE_URL, onclick: (e) => { e.preventDefault(); openExternal(SOURCE_URL); } }, 'Source code')),
       h('p.field-hint', 'Free software under the GNU AGPL v3, based on Notes from The Everything Project by Puter Technologies Inc. Icons from Lucide (ISC license). Ink smoothing by perfect-freehand (MIT license). Equations by Temml (MIT license). PDF printouts by pdf.js (Apache-2.0 license).'),
     ),

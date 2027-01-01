@@ -1,4 +1,10 @@
 :root {
+  /* What the system covers at each edge (src/lib/mobile.js measures it on Android). */
+  --inset-top: env(safe-area-inset-top, 0px);
+  --inset-right: env(safe-area-inset-right, 0px);
+  --inset-bottom: env(safe-area-inset-bottom, 0px);
+  --inset-left: env(safe-area-inset-left, 0px);
+
   --font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", system-ui, Roboto, "Helvetica Neue", Arial, sans-serif;
   --font-note: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Roboto, "Helvetica Neue", Arial, sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
@@ -53,7 +59,7 @@
   --radius-m: 6px;
   --radius-l: 8px;
 
-  --titlebar-h: 40px;
+  --titlebar-h: calc(40px + var(--inset-top));
   --tabs-h: 30px;
   --rail-w: 48px;
   --sections-w: 168px;
