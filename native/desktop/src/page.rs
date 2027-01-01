@@ -1,17 +1,23 @@
 //! The page on screen: its notes and ink.
 
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::Instant;
 
 use gpui::{
-    canvas, div, fill, point, prelude::*, px, rgb, size, transparent_black, AnyElement, Bounds, Context, Entity, EventEmitter, ExternalPaths, Focusable, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, PathBuilder, Pixels, Point, SharedString,
+    canvas, div, fill, point, prelude::*, px, rgb, size, transparent_black, AnyElement, Bounds, Context, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, SharedString,
     ScrollHandle, TextRun, WeakEntity, Window,
 };
 use serde_json::{json, Value};
 
 use crate::editor::{self, color, Editor, Format, State, Way};
+use crate::history::{Log, Spot, Step};
 use crate::pictures::Pictures;
 use notes_core::assets;
 use notes_core::grid::{At, Cell, Grid};
+use notes_core::ink::Item;
 use notes_core::look::{Align, BODY};
 use notes_core::notes::{now, text};
 use notes_core::parts::{parts, Part};
@@ -20,11 +26,12 @@ use crate::theme::{Theme, FONT};
 
 /// Widest a note gets before its lines break.
 const WIDEST: f32 = 640.0;
-const INK: &str = "#1f1f1f";
 /// Room at the sides of a cell, and its line.
 const CELL: f32 = 13.0;
 const NARROWEST: f32 = 60.0;
-const UNDO_LIMIT: usize = 50;
+
+mod draw;
+pub use draw::{Drawn, Kit, Tool};
 
 /// What is done to a table, from the cell being written.
 #[derive(Clone, Copy, PartialEq)]
@@ -52,13 +59,6 @@ pub enum Select {
     Cell,
 }
 
-/// Where a text is: its note, its part of it, and its cell in a table.
-#[derive(Clone, Copy, PartialEq, Debug)]
-struct Spot {
-    outline: usize,
-    part: usize,
-    cell: Option<At>,
-}
 
 pub struct Page {
     pub value: Value,
@@ -68,16 +68,23 @@ pub struct Page {
     scroll: ScrollHandle,
     /// The text last written in, which the toolbar formats.
     active: Option<WeakEntity<Editor>>,
-    /// The note being moved, and where in it the mouse took it.
-    moving: Option<(usize, Point<Pixels>)>,
     /// The last note was made by a click and has nothing in it yet.
     fresh: bool,
     /// The cells selected, by a corner and the one across.
     selected: Option<(Spot, At, At)>,
-    /// How a note was before its tables changed, and where the caret was.
-    /// What was written is undone by each text.
-    undo: Vec<(usize, String, Spot)>,
-    redo: Vec<(usize, String, Spot)>,
+    log: Log,
+    /// Has the keyboard while no text is being written.
+    focus: FocusHandle,
+    ink: Vec<Rc<Drawn>>,
+    ink_edited: bool,
+    kit: Kit,
+    doing: Option<draw::Doing>,
+    /// The ink and the notes selected.
+    chosen: HashSet<String>,
+    notes: BTreeSet<usize>,
+    nudged: Option<Instant>,
+    /// Where each note was drawn last, in the window.
+    places: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
 }
 
 pub enum Event {
@@ -94,6 +101,8 @@ struct Outline {
     at: usize,
     parts: Vec<Shown>,
     edited: bool,
+    /// Deleted, though it may come back. It keeps its place until then.
+    gone: bool,
 }
 
 enum Shown {
@@ -130,16 +139,19 @@ impl Shown {
 }
 
 impl Page {
-    pub fn new(value: Value, root: &Path, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let title = cx.new(|cx| Editor::line(text(&value, "title"), "", 80.0 / 3.0, 900.0, window, cx).fitting(284.0).light());
-        cx.subscribe(&title, |_, _, event, cx| match event {
+    pub fn new(value: Value, root: &Path, kit: Kit, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let log = Log::default();
+        let title = cx.new(|cx| Editor::line(text(&value, "title"), "", 80.0 / 3.0, 900.0, window, cx).fitting(284.0).light().logging(&log, None));
+        cx.subscribe_in(&title, window, |this, _, event, window, cx| match event {
             editor::Event::Changed => cx.emit(Event::Edited),
+            editor::Event::History(back) => this.step(*back, window, cx),
             _ => {}
         })
         .detach();
         cx.observe(&title, |_, _, cx| cx.emit(Event::Moved)).detach();
         let pictures = cx.new(|cx| Pictures::new(root.to_owned(), cx));
         cx.observe(&pictures, |_, _, cx| cx.notify()).detach();
+        let ink = value["ink"].as_array().into_iter().flatten().filter_map(Item::parse).map(|item| Rc::new(Drawn::new(item))).collect();
         let mut page = Self {
             value,
             title,
@@ -147,11 +159,18 @@ impl Page {
             pictures,
             scroll: ScrollHandle::new(),
             active: None,
-            moving: None,
             fresh: false,
             selected: None,
-            undo: Vec::new(),
-            redo: Vec::new(),
+            log,
+            focus: cx.focus_handle(),
+            ink,
+            ink_edited: false,
+            kit,
+            doing: None,
+            chosen: HashSet::new(),
+            notes: BTreeSet::new(),
+            nudged: None,
+            places: Rc::default(),
         };
         for at in 0..page.value["outlines"].as_array().map_or(0, Vec::len) {
             page.show_outline(at, window, cx);
@@ -165,7 +184,7 @@ impl Page {
 
     fn show_outline(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) {
         let parts = self.build(self.outlines.len(), at, window, cx);
-        self.outlines.push(Outline { at, parts, edited: false });
+        self.outlines.push(Outline { at, parts, edited: false, gone: false });
     }
 
     /// The boxes of a note, from its HTML.
@@ -174,22 +193,23 @@ impl Page {
         // A note that was never resized is as wide as its text.
         let wide = place["w"].as_f64().map(|w| (w as f32).clamp(40.0, 4000.0));
         let store = self.pictures.clone();
-        let show = |part: Part, window: &mut Window, cx: &mut Context<Self>| match part {
+        let log = self.log.clone();
+        let show = |(part, piece): (usize, Part), window: &mut Window, cx: &mut Context<Self>| match piece {
             Part::Text(rich) => {
                 let editor = cx.new(|cx| {
-                    let editor = Editor::new(rich, wide.unwrap_or(WIDEST), window, cx).with(&store);
+                    let editor = Editor::new(rich, wide.unwrap_or(WIDEST), window, cx).with(&store).logging(&log, Some(Spot { outline: index, part, cell: None }));
                     if wide.is_some() { editor } else { editor.fitting(40.0) }
                 });
                 Self::watch(&editor, index, window, cx);
                 Shown::Text(editor)
             }
             Part::Table(mut grid) => {
-                let mut slot = |cell: Cell| {
+                let mut slot = |at: At, cell: Cell| {
                     let shade = cell.shade().as_deref().and_then(color);
                     let (header, align) = (cell.is_header(), cell.align());
                     let shown = match cell {
                         Cell::Text(rich) => {
-                            let editor = cx.new(|cx| Editor::new(rich, WIDEST, window, cx).with(&store).cell(shade));
+                            let editor = cx.new(|cx| Editor::new(rich, WIDEST, window, cx).with(&store).cell(shade).logging(&log, Some(Spot { outline: index, part, cell: Some(at) })));
                             Self::watch(&editor, index, window, cx);
                             Ok(editor)
                         }
@@ -197,12 +217,12 @@ impl Page {
                     };
                     Slot { shade, header, align, shown }
                 };
-                let cells = grid.take().into_iter().map(|row| row.into_iter().map(&mut slot).collect()).collect();
+                let cells = grid.take().into_iter().enumerate().map(|(r, row)| row.into_iter().enumerate().map(|(c, cell)| slot((r, c), cell)).collect()).collect();
                 Shown::Table(Sheet { grid, cells })
             }
             Part::Other { html, text } => Shown::Still(html, text),
         };
-        parts(text(place, "html")).into_iter().map(|part| show(part, window, cx)).collect()
+        parts(text(place, "html")).into_iter().enumerate().map(|part| show(part, window, cx)).collect()
     }
 
     fn watch(editor: &Entity<Editor>, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -212,11 +232,10 @@ impl Page {
                 this.outlines[index].edited = true;
                 this.fresh &= index + 1 < this.outlines.len();
                 this.selected = None;
-                this.redo.clear();
                 cx.emit(Event::Edited);
             }
             editor::Event::Leave(way) => this.leave(editor, *way, window, cx),
-            editor::Event::History(back) => this.history(*back, window, cx),
+            editor::Event::History(back) => this.step(*back, window, cx),
             editor::Event::Files(files) => this.import(files.clone(), false, window, cx),
             editor::Event::Picture(bytes, ext) => {
                 let (bytes, name) = (bytes.clone(), format!("picture.{ext}"));
@@ -279,6 +298,10 @@ impl Page {
     /// Puts the caret in a text.
     fn go(&mut self, editor: &Entity<Editor>, at: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
         editor.update(cx, |e, cx| e.set_caret(at, cx));
+        self.focus_text(editor, window, cx);
+    }
+
+    fn focus_text(&mut self, editor: &Entity<Editor>, window: &mut Window, cx: &mut Context<Self>) {
         let focus = editor.focus_handle(cx);
         window.focus(&focus, cx);
         self.find_active(window, cx);
@@ -342,45 +365,46 @@ impl Page {
     }
 
     fn remember(&mut self, outline: usize, spot: Spot, cx: &gpui::App) {
-        self.undo.push((outline, self.htmls(outline, cx).concat(), spot));
-        if self.undo.len() > UNDO_LIMIT {
-            self.undo.remove(0);
-        }
-        self.redo.clear();
+        let step = Step::Note(outline, self.htmls(outline, cx).concat(), Some(spot));
+        self.log.borrow_mut().push(step);
     }
 
-    pub fn can_undo(&self, cx: &gpui::App) -> (bool, bool) {
-        let (undo, redo) = self.active().map_or((false, false), |e| (e.read(cx).can_undo(), e.read(cx).can_redo()));
-        (undo || !self.undo.is_empty(), redo || !self.redo.is_empty())
+    pub fn can_undo(&self) -> (bool, bool) {
+        let log = self.log.borrow();
+        (!log.undo.is_empty(), !log.redo.is_empty())
     }
 
+    /// Undoes the last thing done to the page, or does it again.
     pub fn step(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
-        match self.active().filter(|e| if back { e.read(cx).can_undo() } else { e.read(cx).can_redo() }) {
-            Some(editor) => editor.update(cx, |e, cx| e.step_history(back, cx)),
-            None => self.history(back, window, cx),
-        }
-    }
-
-    /// Undoes what was done to a table, once nothing written after is left.
-    fn history(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((outline, ..)) = (if back { &self.undo } else { &self.redo }).last() else { return };
-        let outline = *outline;
-        let written = self.texts().into_iter().find(|(s, e)| back && s.outline == outline && e.read(cx).can_undo()).map(|(_, e)| e.clone());
-        if let Some(editor) = written {
-            editor.update(cx, |e, cx| e.step_history(true, cx));
-            self.go(&editor, None, window, cx);
-            return;
-        }
-        let here = self.here().filter(|s| s.outline == outline);
-        let now = self.htmls(outline, cx).concat();
-        let Some((_, html, spot)) = (if back { &mut self.undo } else { &mut self.redo }).pop() else { return };
-        (if back { &mut self.redo } else { &mut self.undo }).push((outline, now, here.unwrap_or(spot)));
+        let step = self.log.borrow_mut().side(back).pop();
+        let Some(step) = step else { return };
+        self.nudged = None;
         self.selected = None;
-        self.rewrite(outline, html, window, cx);
-        let first = || self.texts().into_iter().find(|(s, _)| s.outline == outline).map(|(_, e)| e.clone());
-        if let Some(editor) = self.at(spot).or_else(first) {
-            self.go(&editor, None, window, cx);
-        }
+        let was = match step {
+            Step::Text(spot, rich, caret) => {
+                let Some(editor) = spot.map_or_else(|| Some(self.title.clone()), |s| self.at(s)) else { return };
+                let (rich, before) = editor.update(cx, |e, cx| e.restore(rich, caret, cx));
+                self.focus_text(&editor, window, cx);
+                Step::Text(spot, rich, before)
+            }
+            Step::Note(outline, html, spot) => {
+                let was = Step::Note(outline, self.htmls(outline, cx).concat(), self.here().filter(|s| s.outline == outline).or(spot));
+                self.rewrite(outline, html, window, cx);
+                let first = || self.texts().into_iter().find(|(s, _)| s.outline == outline).map(|(_, e)| e.clone());
+                if let Some(editor) = spot.and_then(|s| self.at(s)).or_else(first) {
+                    self.go(&editor, None, window, cx);
+                }
+                was
+            }
+            Step::Layout(layout) => {
+                let mut was = self.layout();
+                was.places.truncate(layout.places.len());
+                self.set_layout(layout, window, cx);
+                self.focus_page(window, cx);
+                Step::Layout(was)
+            }
+        };
+        self.log.borrow_mut().side(!back).push(was);
     }
 
     /// The cells a command acts on: the selected ones, or that of the caret.
@@ -459,11 +483,12 @@ impl Page {
     /// The caret's text, or that of a new note when it is in none.
     fn writing(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Spot> {
         if let Some(here) = self.here() {
+            // One left empty comes back.
+            self.outlines[here.outline].gone = false;
             return Some(here);
         }
         // Under the others.
-        let low = self.value["outlines"].as_array().into_iter().flatten().filter_map(|o| o["y"].as_f64()).fold(f64::NEG_INFINITY, f64::max);
-        let y = if low.is_finite() { low + 120.0 } else { 130.0 };
+        let y = (0..self.outlines.len()).filter(|i| !self.outlines[*i].gone).filter_map(|i| self.place_of(i)).fold(128.0, |low: f64, r| low.max(r.y + r.h + 24.0)) - 12.0;
         self.start_note(48.0, y as f32, window, cx);
         self.here()
     }
@@ -557,9 +582,17 @@ impl Page {
             self.value["outlines"][outline.at]["html"] = json!(html);
             outline.edited = false;
         }
+        if std::mem::take(&mut self.ink_edited) {
+            self.value["ink"] = self.ink.iter().map(|d| d.item.value()).collect();
+        }
         let mut value = self.value.clone();
-        if let Some(list) = value["outlines"].as_array_mut().filter(|_| self.fresh) {
-            list.pop();
+        if let Some(list) = value["outlines"].as_array_mut() {
+            if self.fresh {
+                list.pop();
+            }
+            let gone: HashSet<usize> = self.outlines.iter().filter(|o| o.gone).map(|o| o.at).collect();
+            let mut at = 0..;
+            list.retain(|_| at.next().is_some_and(|i| !gone.contains(&i)));
         }
         value
     }
@@ -572,12 +605,36 @@ impl Page {
     /// Learns which text has the focus.
     pub fn find_active(&mut self, window: &Window, cx: &mut Context<Self>) {
         let found = self.texts().into_iter().map(|(_, e)| e).chain([&self.title]).find(|e| e.focus_handle(cx).is_focused(window)).map(Entity::downgrade);
-        let Some(found) = found else { return };
-        // Only one text has something selected.
-        if let Some(old) = self.active().filter(|old| old.entity_id() != found.entity_id()) {
-            old.update(cx, |e, cx| e.let_go(cx));
+        if found.is_none() && !self.focus.is_focused(window) {
+            return;
         }
-        self.active = Some(found);
+        // Only one text has something selected, and a note left empty goes.
+        if let Some(old) = self.active().filter(|old| found.as_ref().is_none_or(|new| old.entity_id() != new.entity_id())) {
+            old.update(cx, |e, cx| e.let_go(cx));
+            let to = found.as_ref().and_then(WeakEntity::upgrade).and_then(|e| self.spot_of(&e)).map(|s| s.outline);
+            let left = self.spot_of(&old).map(|s| s.outline).filter(|left| Some(*left) != to);
+            if let Some(left) = left.filter(|i| !self.outlines[*i].gone && self.is_empty(*i, cx)) {
+                self.outlines[left].gone = true;
+                cx.emit(Event::Edited);
+            }
+        }
+        if found.is_some() {
+            self.active = found;
+            if self.kit.tool == Tool::Type {
+                self.clear_selection(cx);
+            }
+        }
+    }
+
+    /// Whether nothing was written in a note.
+    fn is_empty(&self, outline: usize, cx: &gpui::App) -> bool {
+        self.outlines[outline].parts.iter().all(|p| matches!(p, Shown::Text(e) if e.read(cx).rich.text.trim().is_empty()))
+    }
+
+    /// Makes the boxes of a note again, for another width.
+    fn rebuild(&mut self, outline: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let html = self.htmls(outline, cx).concat();
+        self.rewrite(outline, html, window, cx);
     }
 
     /// How the text being written looks, if any is.
@@ -610,8 +667,32 @@ impl Page {
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         // The window would take the focus back after this.
         window.prevent_default();
-        let at = event.position - self.scroll.bounds().origin - self.scroll.offset();
-        self.start_note(f32::from(at.x), f32::from(at.y) - 20.0, window, cx);
+        let at = self.point(event.position);
+        if self.pick(at, window, cx) {
+            return;
+        }
+        self.clear_selection(cx);
+        self.start_note(at.0 as f32, at.1 as f32 - 20.0, window, cx);
+    }
+
+    /// Escape leaves the text and selects its note.
+    fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(here) = self.here().filter(|_| !self.focus.is_focused(window)) else { return };
+        cx.stop_propagation();
+        self.focus_page(window, cx);
+        if !self.outlines[here.outline].gone {
+            self.clear_selection(cx);
+            self.notes.insert(here.outline);
+            cx.notify();
+        }
+    }
+
+    /// Ctrl+A with all of a text selected takes the whole page.
+    fn select_more(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.here().is_some() && self.active().is_some_and(|e| e.read(cx).is_all_selected()) {
+            cx.stop_propagation();
+            self.select_everything(window, cx);
+        }
     }
 
     fn start_note(&mut self, x: f32, y: f32, window: &mut Window, cx: &mut Context<Self>) {
@@ -619,6 +700,9 @@ impl Page {
         self.selected = None;
         if self.fresh {
             // The empty one moves here instead.
+            if let Some(last) = self.outlines.last_mut() {
+                last.gone = false;
+            }
             let place = &mut self.value["outlines"][self.outlines.len() - 1];
             (place["x"], place["y"]) = (json!(x), json!(y));
         } else {
@@ -658,19 +742,6 @@ impl Page {
         self.import(files.paths().to_vec(), false, window, cx);
     }
 
-    fn drag(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let Some((index, held)) = self.moving else { return };
-        if event.pressed_button != Some(MouseButton::Left) {
-            self.moving = None;
-            return;
-        }
-        let to = event.position - self.scroll.offset() - held;
-        let place = &mut self.value["outlines"][self.outlines[index].at];
-        (place["x"], place["y"]) = (json!(f32::from(to.x).round().max(8.0)), json!(f32::from(to.y).round().max(0.0)));
-        cx.emit(Event::Edited);
-        cx.notify();
-    }
-
     fn part(&self, index: usize, part: usize, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         match &self.outlines[index].parts[part] {
             Shown::Text(editor) => editor.clone().into_any_element(),
@@ -683,7 +754,7 @@ impl Page {
     /// note when they don't fit.
     fn widths(&self, spot: Spot, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Vec<Pixels> {
         let Some(sheet) = self.sheet(spot) else { return Vec::new() };
-        let room = self.value["outlines"][self.outlines[spot.outline].at]["w"].as_f64().map_or(WIDEST, |w| w as f32);
+        let room = self.widened(spot.outline).or(self.value["outlines"][self.outlines[spot.outline].at]["w"].as_f64()).map_or(WIDEST, |w| w as f32);
         let most = px((room - CELL).max(NARROWEST));
         let count = sheet.cells.iter().map(Vec::len).max().unwrap_or(0);
         let mut wide = vec![NARROWEST; count];
@@ -757,7 +828,7 @@ impl Page {
 
     /// The mouse, held since another cell, is over this one.
     fn reach(&mut self, over: Spot, event: &MouseMoveEvent, cx: &mut Context<Self>) {
-        let Some(here) = self.here().filter(|_| event.pressed_button == Some(MouseButton::Left) && self.moving.is_none()) else { return };
+        let Some(here) = self.here().filter(|_| event.pressed_button == Some(MouseButton::Left)) else { return };
         let (Some(from), Some(to)) = (here.cell, over.cell) else { return };
         let same = (here.outline, here.part) == (over.outline, over.part);
         let next = (same && (from != to || self.selected.is_some())).then_some((here, from, to));
@@ -773,6 +844,11 @@ impl Page {
         let n = |key: &str, or: f64| place[key].as_f64().unwrap_or(or) as f32;
         let (x, y) = (n("x", 48.0), n("y", 130.0));
         let active = self.here().is_some_and(|s| s.outline == index) && self.active().is_some_and(|e| e.focus_handle(cx).is_focused(window));
+        let chosen = self.notes.contains(&index);
+        let moved = self.moved(index);
+        let (x, y) = (x + moved.0 as f32, y + moved.1 as f32);
+        let places = self.places.clone();
+        let measure = canvas(move |bounds, _, _| _ = places.borrow_mut().insert(index, bounds), |_, _, _, _| ()).absolute().top_0().left_0().size_full();
         let parts: Vec<_> = (0..outline.parts.len()).map(|p| self.part(index, p, theme, window, cx)).collect();
         let group = SharedString::from(format!("note {index}"));
         let (line, bar) = (theme.frame, theme.frame_bar);
@@ -790,6 +866,7 @@ impl Page {
                     .relative()
                     .min_w(px(40.))
                     .pt(px(9.))
+                    .child(measure)
                     .child(
                         div()
                             .absolute()
@@ -798,8 +875,8 @@ impl Page {
                             .right(px(-6.))
                             .bottom(px(-6.))
                             .border_1()
-                            .border_color(if active { line } else { none })
-                            .group_hover(group.clone(), move |s| s.border_color(if active { line } else { line.opacity(0.55) })),
+                            .border_color(if chosen { theme.focus } else if active { line } else { none })
+                            .when(!chosen, |d| d.group_hover(group.clone(), move |s| s.border_color(if active { line } else { line.opacity(0.55) }))),
                     )
                     .child(
                         div()
@@ -815,16 +892,23 @@ impl Page {
                             .cursor_move()
                             .border_1()
                             .border_color(if active { line } else { none })
-                            .when(active, |d| d.bg(bar))
-                            .group_hover(group, move |s| s.bg(if active { bar } else { bar.opacity(0.7) }))
+                            .when(active || chosen, |d| d.bg(bar))
+                            .group_hover(group.clone(), move |s| s.bg(if active { bar } else { bar.opacity(0.7) }))
                             .child(dots)
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                                    cx.stop_propagation();
-                                    this.moving = Some((index, event.position - this.scroll.offset() - point(px(x), px(y))));
-                                }),
+                                cx.listener(move |this, event, window, cx| this.grab_note(index, event, window, cx)),
                             ),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .right(px(-10.))
+                            .bottom(px(-6.))
+                            .w(px(7.))
+                            .cursor_ew_resize()
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, event, window, cx| this.grab_width(index, event, window, cx))),
                     )
                     .child(div().relative().flex().flex_col().items_start().children(parts)),
             )
@@ -882,12 +966,7 @@ fn rules(kind: &str, color: Hsla) -> impl IntoElement {
 impl Render for Page {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(window);
-        let strokes: Vec<Stroke> = self.value["ink"].as_array().into_iter().flatten().filter_map(|i| stroke(i, &theme)).collect();
-        let (mut right, mut bottom) = (900.0_f32, 600.0_f32);
-        for p in strokes.iter().flat_map(|s| &s.points) {
-            (right, bottom) = (right.max(p.0 + 80.0), bottom.max(p.1 + 200.0));
-        }
-        let ink = canvas(|_, _, _| (), move |bounds, _, window, _| strokes.iter().for_each(|s| s.paint(bounds, window))).absolute().left_0().top_0().w(px(right)).h(px(bottom));
+        let end = self.ink_end();
         let paper = notes_core::colors::paper(text(&self.value, "color"), theme.dark).and_then(color).unwrap_or(theme.paper);
         let rule = color(text(&self.value, "ruleColor")).unwrap_or(theme.rule);
         let created = text(&self.value, "created");
@@ -920,9 +999,14 @@ impl Render for Page {
             .capture_action(cx.listener(|this, _: &editor::Backspace, window, cx| this.empty(window, cx)))
             .on_drop(cx.listener(Self::drop_files))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
-            .on_mouse_move(cx.listener(Self::drag))
-            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.moving = None))
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::key))
+            .capture_action(cx.listener(|this, _: &editor::Escape, window, cx| this.escape(window, cx)))
+            .capture_action(cx.listener(|this, _: &editor::SelectAll, window, cx| this.select_more(window, cx)))
             .children(self.value["rules"].as_str().map(|kind| rules(kind, rule)))
+            .child(self.show_ink(true, &theme))
+            // Room to go on drawing.
+            .child(div().absolute().top_0().left_0().w(px(end.0 as f32 + 80.)).h(px(end.1 as f32 + 200.)))
             .child(
                 div()
                     .absolute()
@@ -931,60 +1015,10 @@ impl Render for Page {
                     .child(div().px(px(2.)).pb(px(4.)).border_b_1().border_color(theme.title_line).child(self.title.clone()))
                     .child(meta),
             )
-            .children((0..self.outlines.len()).map(|i| self.outline(i, &theme, window, cx)).collect::<Vec<_>>())
-            .child(ink)
+            .children((0..self.outlines.len()).filter(|i| !self.outlines[*i].gone).map(|i| self.outline(i, &theme, window, cx)).collect::<Vec<_>>())
+            .child(self.show_ink(false, &theme))
+            .children(self.show_tools(&theme, cx))
     }
-}
-
-struct Stroke {
-    points: Vec<(f32, f32)>,
-    width: f32,
-    color: Hsla,
-}
-
-impl Stroke {
-    fn paint(&self, bounds: Bounds<Pixels>, window: &mut Window) {
-        let at = |p: &(f32, f32)| -> Point<Pixels> { bounds.origin + point(px(p.0), px(p.1)) };
-        let Some((first, rest)) = self.points.split_first() else { return };
-        let mut path = PathBuilder::stroke(px(self.width));
-        path.move_to(at(first));
-        rest.iter().for_each(|p| path.line_to(at(p)));
-        if let Ok(path) = path.build() {
-            window.paint_path(path, self.color);
-        }
-    }
-}
-
-fn stroke(item: &Value, theme: &Theme) -> Option<Stroke> {
-    let n = |key: &str| item[key].as_f64().unwrap_or_default() as f32;
-    // Black ink is light on dark paper.
-    let mut ink = color(text(item, "color")).filter(|_| !(theme.dark && text(item, "color") == INK)).unwrap_or(theme.text);
-    if item["highlighter"] == true {
-        ink = ink.opacity(0.4);
-    }
-    let (a, b) = ((n("x1"), n("y1")), (n("x2"), n("y2")));
-    let (l, r, t, d) = (a.0.min(b.0), a.0.max(b.0), a.1.min(b.1), a.1.max(b.1));
-    let (cx, cy) = ((l + r) / 2.0, (t + d) / 2.0);
-    let points = match text(item, "kind") {
-        "rect" => vec![(l, t), (r, t), (r, d), (l, d), (l, t)],
-        "triangle" => vec![(cx, t), (r, d), (l, d), (cx, t)],
-        "diamond" => vec![(cx, t), (r, cy), (cx, d), (l, cy), (cx, t)],
-        "ellipse" => (0..=48).map(|i| (i as f32 / 48.0) * std::f32::consts::TAU).map(|s| (cx + s.cos() * (r - l) / 2.0, cy + s.sin() * (d - t) / 2.0)).collect(),
-        kind @ ("arrow" | "doubleArrow") => {
-            let angle = (b.1 - a.1).atan2(b.0 - a.0);
-            let head = |tip: (f32, f32), turn: f32| [2.6_f32, -2.6].map(|s| (tip.0 + (angle + turn + s).cos() * 14.0, tip.1 + (angle + turn + s).sin() * 14.0));
-            let [b1, b2] = head(b, 0.0);
-            let mut points = vec![a, b, b1, b, b2];
-            if kind == "doubleArrow" {
-                let [a1, a2] = head(a, std::f32::consts::PI);
-                points.splice(0..0, [a1, a, a2]);
-            }
-            points
-        }
-        "line" => vec![a, b],
-        _ => item["points"].as_array().into_iter().flatten().map(|p| (p[0].as_f64().unwrap_or_default() as f32, p[1].as_f64().unwrap_or_default() as f32)).collect(),
-    };
-    (points.len() > 1).then(|| Stroke { points, width: n("width").max(1.0), color: ink })
 }
 
 #[cfg(test)]
@@ -1000,7 +1034,7 @@ mod tests {
         cx.update(|cx| cx.bind_keys(editor::keys()));
         let value = json!({ "id": "p", "title": "t", "outlines": [{ "id": "o", "x": 48, "y": 130, "html": html }] });
         let folder = root.clone();
-        let (page, cx) = cx.add_window_view(|window, cx| Page::new(value, &folder, window, cx));
+        let (page, cx) = cx.add_window_view(|window, cx| Page::new(value, &folder, Kit::default(), window, cx));
         page.update_in(cx, |p, window, cx| {
             let first = p.texts()[0].1.clone();
             p.go(&first, Some(0), window, cx);
@@ -1064,6 +1098,45 @@ mod tests {
         assert_eq!(html(&page, cx), sorted);
         cx.simulate_keystrokes("ctrl-y");
         assert_eq!(html(&page, cx), "<p><br></p><p>fin</p>");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui::test]
+    fn undoes_ink_writing_and_moves_in_order(cx: &mut TestAppContext) {
+        let (page, root, cx) = open("<p>uno</p>", cx);
+        cx.simulate_input("a");
+        let item = |x: f64| json!({ "id": format!("i{x}"), "type": "shape", "kind": "rect", "color": "#1f1f1f", "width": 2, "x1": x, "y1": 300, "x2": x + 50.0, "y2": 340 });
+        page.update_in(cx, |p, window, cx| {
+            p.ink = [item(10.0), item(200.0)].iter().filter_map(Item::parse).map(|i| Rc::new(Drawn::new(i))).collect();
+            p.select_everything(window, cx);
+        });
+        let places = |page: &Entity<Page>, cx: &mut VisualTestContext| {
+            page.update(cx, |p, cx| {
+                let value = p.commit(cx);
+                (value["outlines"][0]["x"].as_f64(), value["ink"].as_array().map_or(0, Vec::len), value["ink"][0]["x1"].as_f64())
+            })
+        };
+        // Everything stops at the edge together, and two arrows are one step.
+        cx.simulate_keystrokes("left left down");
+        assert_eq!(places(&page, cx), (Some(39.0), 2, Some(1.0)));
+        cx.simulate_keystrokes("delete");
+        assert_eq!(places(&page, cx), (None, 0, None));
+        cx.simulate_keystrokes("ctrl-z");
+        assert_eq!(places(&page, cx), (Some(39.0), 2, Some(1.0)));
+        cx.simulate_keystrokes("ctrl-z");
+        assert_eq!(places(&page, cx), (Some(48.0), 2, Some(10.0)));
+        assert_eq!(html(&page, cx), "<p>auno</p>");
+        cx.simulate_keystrokes("ctrl-z");
+        assert_eq!(html(&page, cx), "<p>uno</p>");
+        cx.simulate_keystrokes("ctrl-y ctrl-y ctrl-y");
+        assert_eq!(places(&page, cx), (None, 0, None));
+        // Escape selects the note and Enter goes back to it.
+        cx.simulate_keystrokes("ctrl-z ctrl-z ctrl-z ctrl-y");
+        cx.simulate_keystrokes("escape");
+        page.update(cx, |p, _| assert!(p.has_selected().1));
+        cx.simulate_keystrokes("enter");
+        cx.simulate_input("z");
+        assert_eq!(html(&page, cx), "<p>aunoz</p>");
         std::fs::remove_dir_all(root).unwrap();
     }
 

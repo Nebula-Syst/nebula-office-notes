@@ -4,10 +4,11 @@ use gpui::{div, prelude::*, px, AnyElement, App, Context, Div, Focusable, FontWe
 
 use crate::editor::{self, color, Format, State};
 use crate::menu::{row, Act, Item, View};
-use crate::page::{Change, Select};
+use crate::page::{Change, Kit, Select, Tool};
 use crate::theme::{self, Theme};
 use crate::{icons, Shell};
 use notes_core::colors;
+use notes_core::ink::{self, PENS, SHAPES};
 use notes_core::look::Align;
 use notes_core::notes::Sort;
 use notes_core::rich::NOTE_TAGS;
@@ -41,17 +42,6 @@ const FONTS: [(&str, &str); 11] = [
     ("Garamond", "Garamond, Georgia, serif"),
     ("Courier New", "'Courier New', Courier, monospace"),
     ("Monospace", "ui-monospace, Menlo, Consolas, monospace"),
-];
-const SHAPES: [&str; 7] = ["line", "arrow", "doubleArrow", "rect", "ellipse", "triangle", "diamond"];
-const PENS: [(&str, &str); 8] = [
-    ("inkPen", "#1f1f1f"),
-    ("inkPen", "#1c5fd4"),
-    ("inkPen", "#c42b1c"),
-    ("inkPen", "#2b8a3e"),
-    ("inkPen", "#7e2fa8"),
-    ("inkHighlighter", "#ffe500"),
-    ("inkHighlighter", "#5dff5d"),
-    ("inkHighlighter", "#ff7ce0"),
 ];
 const RULES: [(&str, &str); 8] = [
     ("narrow", "Narrow Ruled"),
@@ -405,9 +395,14 @@ impl Shell {
 
     fn shapes(&self, now: &Now, cx: &mut Context<Self>) -> AnyElement {
         let theme = now.theme;
-        let one = |name: &'static str| div().size(px(26.)).flex().items_center().justify_center().child(icons::command(name, 16., true, theme.input, theme, cx));
-        let items = div().p(px(4.)).flex().flex_col().gap(px(2.)).children(SHAPES.chunks(4).map(|row| div().flex().gap(px(2.)).children(row.iter().map(|n| one(n))))).into_any_element();
-        self.gallery("shapes", false, items, theme, cx)
+        let can = self.page.is_some();
+        let one = |(name, label): &(&'static str, &'static str), cx: &mut Context<Self>| {
+            let on = self.kit.tool == Tool::Shape && self.kit.shape == *name;
+            let button = div().id(*name).size(px(26.)).rounded(px(4.)).flex().items_center().justify_center().when(on, |d| d.bg(theme.pressed)).child(icons::command(name, 16., !can, theme.input, theme, cx));
+            self.live(button, label, "", can.then_some(Act::Shape(name)), theme, cx)
+        };
+        let items = div().p(px(4.)).flex().flex_col().gap(px(2.)).children(SHAPES.chunks(4).map(|row| div().flex().gap(px(2.)).children(row.iter().map(|n| one(n, cx)).collect::<Vec<_>>())).collect::<Vec<_>>()).into_any_element();
+        self.gallery("shapes", can, items, theme, cx)
     }
 
     fn insert(&self, now: &Now, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -433,22 +428,49 @@ impl Shell {
             group(vec![stamps], false, theme),
             group(vec![self.shapes(now, cx), b("hrLine", "Horizontal Line", &["Horizontal", "Line"], cx)], false, theme),
             group(vec![b("recordAudio", "Audio Recording", &["Audio", "Recording"], cx), b("recordVideo", "Video Recording", &["Video", "Recording"], cx)], false, theme),
-            group(vec![b("template", "Page Templates", &["Page", "Templates"], cx), b("insertSpace", "Insert Space", &["Insert", "Space"], cx)], false, theme),
+            group(vec![b("template", "Page Templates", &["Page", "Templates"], cx), self.space(now, cx)], false, theme),
         ]
+    }
+
+    fn space(&self, now: &Now, cx: &mut Context<Self>) -> AnyElement {
+        self.big("insertSpace", "Insert Space", &["Insert", "Space"], self.page.is_some().then_some(Act::Tool(Tool::Space)), self.kit.tool == Tool::Space, now, cx).into_any_element()
     }
 
     fn draw(&self, now: &Now, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let theme = now.theme;
-        let b = |icon, label, lines: &[&'static str], cx: &mut Context<Self>| self.big(icon, label, lines, None, false, now, cx).into_any_element();
-        let pen = |(name, ink): &(&'static str, &'static str)| {
-            div().w(px(32.)).h(px(30.)).flex().items_center().justify_center().child(icons::pen(name, ink, 22., true, theme.input, theme, cx))
+        let Kit { tool, pen: held, to_shape, .. } = self.kit;
+        let (can, some) = self.page.as_ref().map_or((false, false), |p| (true, p.read(cx).has_selected().1));
+        let b = |icon, label, lines: &[&'static str], act: Act, on: bool, cx: &mut Context<Self>| self.big(icon, label, lines, can.then_some(act), on, now, cx).into_any_element();
+        let pen = |i: usize, cx: &mut Context<Self>| {
+            let pen = &PENS[i];
+            let name = if pen.highlighter { "inkHighlighter" } else { "inkPen" };
+            let on = tool == Tool::Pen && held == Some(i);
+            let button = div().id(("pen", i)).w(px(32.)).h(px(30.)).rounded(px(4.)).flex().items_center().justify_center().when(on, |d| d.bg(theme.pressed)).child(icons::pen(name, pen.color, 22., !can, theme.input, theme, cx));
+            self.live(button, pen.label, "", can.then_some(Act::Pen(i)), theme, cx)
         };
-        let pens = div().p(px(1.)).flex().flex_col().children(PENS.chunks(4).map(|row| div().flex().gap(px(1.)).children(row.iter().map(pen)))).into_any_element();
+        let pens = div().p(px(1.)).flex().flex_col().children((0..PENS.len().div_ceil(4)).map(|r| div().flex().gap(px(1.)).children((r * 4..PENS.len().min(r * 4 + 4)).map(|i| pen(i, cx)).collect::<Vec<_>>())).collect::<Vec<_>>()).into_any_element();
+        let hanging = self.menu("penSettings", theme, cx);
         vec![
-            group(vec![b("type", "Type", &["Type"], cx), b("lasso", "Lasso Select", &["Lasso", "Select"], cx), b("insertSpace", "Insert Space", &["Insert", "Space"], cx), b("eraser", "Eraser", &["Eraser"], cx)], true, theme),
-            group(vec![self.gallery("pens", false, pens, theme, cx), b("palette", "Color & Thickness", &["Color &", "Thickness"], cx)], false, theme),
-            group(vec![self.shapes(now, cx), b("inkToShape", "Ink to Shape", &["Ink to", "Shape"], cx)], false, theme),
-            group(vec![b("trash", "Delete", &["Delete"], cx)], false, theme),
+            group(
+                vec![
+                    b("type", "Type", &["Type"], Act::Tool(Tool::Type), tool == Tool::Type, cx),
+                    b("lasso", "Lasso Select", &["Lasso", "Select"], Act::Tool(Tool::Lasso), tool == Tool::Lasso, cx),
+                    self.space(now, cx),
+                    b("eraser", "Eraser", &["Eraser"], Act::Tool(Tool::Eraser), tool == Tool::Eraser, cx),
+                ],
+                true,
+                theme,
+            ),
+            group(
+                vec![
+                    self.gallery("pens", can, pens, theme, cx),
+                    self.big("palette", "Color & Thickness", &["Color &", "Thickness"], can.then_some(Act::Menu("penSettings")), false, now, cx).children(hanging).into_any_element(),
+                ],
+                false,
+                theme,
+            ),
+            group(vec![self.shapes(now, cx), b("inkToShape", "Ink to Shape", &["Ink to", "Shape"], Act::ToShape, to_shape, cx)], false, theme),
+            group(vec![self.big("trash", "Delete", &["Delete"], some.then_some(Act::DeleteInk), false, now, cx).into_any_element()], false, theme),
         ]
     }
 
@@ -544,7 +566,7 @@ impl Shell {
     }
 
     pub fn title_bar(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        let (undo, redo) = self.page.as_ref().map_or((false, false), |p| p.read(cx).can_undo(cx));
+        let (undo, redo) = self.page.as_ref().map_or((false, false), |p| p.read(cx).can_undo());
         let button = |id: &'static str, icon: &'static str, keys: &'static str, act: Option<Act>, cx: &mut Context<Self>| {
             let d = div().id(id).relative().size(px(28.)).flex().items_center().justify_center().rounded(px(6.)).child(icons::command(icon, 18., act.is_none(), theme.chrome, theme, cx));
             self.live(d, id, keys, act, theme, cx)
@@ -707,6 +729,15 @@ impl Shell {
             [("Use System Setting", "monitor"), ("Light", "sun"), ("Dark", "moon")].into_iter().zip(0..).map(|((label, icon), n)| row(label, icon, Act::Theme(n)).checked(theme::choice() == n).into())
         };
         match id {
+            "pens" => PENS.iter().enumerate().map(|(i, p)| row(p.label, if p.highlighter { "inkHighlighter" } else { "inkPen" }, Act::Pen(i)).checked(self.kit.pen == Some(i)).into()).collect(),
+            "shapes" => SHAPES.iter().map(|(name, label)| row(*label, name, Act::Shape(name)).into()).collect(),
+            "penSettings" => {
+                let mut items = vec![Item::Head("Color"), Item::Colors(ink::COLORS.iter().map(|c| (*c, Act::Ink(Some(c), None, None))).collect()), Item::Line, Item::Head("Thickness")];
+                items.extend(ink::WIDTHS.iter().map(|w| row(format!("{w} pt"), "", Act::Ink(None, Some(*w), None)).checked(self.kit.width == *w).into()));
+                let marker = self.kit.highlighter;
+                items.extend([Item::Line, row("Highlighter", "", Act::Ink(None, None, Some(!marker))).checked(marker).into()]);
+                items
+            }
             "file" => {
                 let mut items: Vec<Item> = vec![
                     row("New Page", "newPage", Act::NewPage).keys("Ctrl+N").when(self.can_add_page()).into(),

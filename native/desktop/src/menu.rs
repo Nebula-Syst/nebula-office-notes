@@ -3,7 +3,7 @@
 use gpui::{deferred, anchored, div, point, prelude::*, px, AnyElement, Context, Hsla, MouseButton, SharedString};
 
 use crate::editor::{color, Format};
-use crate::page::{Change, Select};
+use crate::page::{Change, Select, Tool};
 use crate::theme::Theme;
 use notes_core::notes::Sort;
 use crate::{icons, Shell};
@@ -49,6 +49,14 @@ pub enum Act {
     Table(usize, usize),
     Change(Change),
     Select(Select),
+    Tool(Tool),
+    /// One of the pens there are.
+    Pen(usize),
+    /// Another color, width or kind for the pen.
+    Ink(Option<&'static str>, Option<f64>, Option<bool>),
+    Shape(&'static str),
+    ToShape,
+    DeleteInk,
     /// Asks for pictures, or for files to attach.
     Files(bool),
 }

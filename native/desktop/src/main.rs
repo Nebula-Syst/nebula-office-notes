@@ -3,6 +3,7 @@
 
 #[macro_use]
 mod editor;
+mod history;
 mod icons;
 mod menu;
 mod nav;
@@ -21,7 +22,7 @@ use serde_json::{json, Value};
 use editor::Editor;
 use menu::{Act, View};
 use notes_core::notes::{now, read_json, Notes, Sort};
-use page::Page;
+use page::{Kit, Page, Tool};
 use theme::Theme;
 
 actions!(shell, [NewPage, SaveNow, FullPage, FindNotes, CloseMenu]);
@@ -67,6 +68,7 @@ struct Shell {
     ribbon: bool,
     tab: usize,
     sort: Sort,
+    kit: Kit,
     /// The last colors used.
     marker: &'static str,
     letters: &'static str,
@@ -145,6 +147,7 @@ impl Shell {
             ribbon: prefs["ribbon"] != false,
             tab: 0,
             sort: Sort::Manual,
+            kit: Kit { to_shape: prefs["inkToShape"] == true, ..Kit::default() },
             marker: "#fff176",
             letters: "#c00000",
             menu: None,
@@ -185,7 +188,7 @@ impl Shell {
     }
 
     fn remember(&mut self, cx: &mut Context<Self>) {
-        let prefs = json!({ "theme": theme::choice(), "ribbon": self.ribbon });
+        let prefs = json!({ "theme": theme::choice(), "ribbon": self.ribbon, "inkToShape": self.kit.to_shape });
         let saved = self.notes.files.write(PREFS, prefs.to_string().as_bytes());
         self.told("Could not save the settings", saved, cx);
     }
@@ -214,7 +217,8 @@ impl Shell {
                     self.section = section;
                 }
                 let root = self.root.clone();
-                let page = cx.new(|cx| Page::new(value, &root, window, cx));
+                let kit = self.kit.clone();
+                let page = cx.new(|cx| Page::new(value, &root, kit, window, cx));
                 cx.subscribe(&page, |this, _, event: &page::Event, cx| {
                     if matches!(event, page::Event::Edited) {
                         this.dirty = true;
@@ -325,6 +329,39 @@ impl Shell {
                     page.update(cx, |p, cx| p.select(what, cx));
                 }
             }
+            Act::Tool(tool) => {
+                self.kit.tool = tool;
+                self.take_up(window, cx);
+            }
+            Act::Shape(shape) => {
+                (self.kit.tool, self.kit.shape) = (Tool::Shape, shape);
+                self.take_up(window, cx);
+            }
+            Act::Pen(pen) => {
+                self.kit.take(pen);
+                let Kit { color, width, highlighter, .. } = self.kit.clone();
+                self.set_pen(Some(&color), Some(width), Some(highlighter), window, cx);
+            }
+            Act::Ink(color, width, highlighter) => {
+                self.kit.pen = None;
+                self.kit.color = color.map_or(std::mem::take(&mut self.kit.color), Into::into);
+                self.kit.width = width.unwrap_or(self.kit.width);
+                self.kit.highlighter = highlighter.unwrap_or(self.kit.highlighter);
+                self.set_pen(color, width, highlighter, window, cx);
+            }
+            Act::ToShape => {
+                self.kit.to_shape = !self.kit.to_shape;
+                if self.kit.to_shape {
+                    self.kit.tool = Tool::Pen;
+                }
+                self.take_up(window, cx);
+                self.remember(cx);
+            }
+            Act::DeleteInk => {
+                if let Some(page) = &self.page {
+                    page.update(cx, |p, cx| p.delete_selected(cx));
+                }
+            }
             Act::Files(attach) => self.ask_files(attach, window, cx),
             Act::Date => on_text(&|e, cx| e.write(&notes_core::dates::short(&now()), cx), cx),
             Act::Time => on_text(&|e, cx| e.write(&notes_core::dates::time(&now()), cx), cx),
@@ -412,6 +449,24 @@ impl Shell {
             Act::Source => cx.open_url(env!("CARGO_PKG_REPOSITORY")),
         }
         cx.notify();
+    }
+
+    fn take_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let kit = self.kit.clone();
+        if let Some(page) = &self.page {
+            page.update(cx, |p, cx| p.set_kit(kit, window, cx));
+        }
+    }
+
+    /// Changes the ink selected, or takes the pen when there is none.
+    fn set_pen(&mut self, color: Option<&str>, width: Option<f64>, highlighter: Option<bool>, window: &mut Window, cx: &mut Context<Self>) {
+        let chosen = self.page.clone().filter(|p| p.read(cx).has_selected().0);
+        if let Some(page) = &chosen {
+            page.update(cx, |p, cx| p.restyle(color, width, highlighter, cx));
+        } else {
+            self.kit.tool = Tool::Pen;
+        }
+        self.take_up(window, cx);
     }
 
     fn ask_files(&mut self, attach: bool, window: &mut Window, cx: &mut Context<Self>) {

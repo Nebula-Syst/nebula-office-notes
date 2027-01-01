@@ -13,6 +13,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use notes_core::assets;
 use notes_core::look::{bullets, hex, Align, Look, Style, BODY};
 use notes_core::rich::{name, tag_icon, Object, Rich, OBJECT};
+use crate::history::{Log, Spot, Step};
 use crate::pictures::Pictures;
 use crate::theme::{Theme, FONT};
 
@@ -210,6 +211,9 @@ pub struct Editor {
     hint: Option<SharedString>,
     undo: Vec<(Rich, usize)>,
     redo: Vec<(Rich, usize)>,
+    /// In a page, what it has to undo is the page's: where that is kept, and
+    /// which of its texts this is.
+    log: Option<(Log, Option<Spot>)>,
     /// Where typing would go on, to undo a run of letters at once.
     typing: Option<usize>,
     /// Without them it has no place for pictures.
@@ -268,6 +272,7 @@ impl Editor {
             hint: None,
             undo: Vec::new(),
             redo: Vec::new(),
+            log: None,
             typing: None,
             pictures: None,
             cell: false,
@@ -281,6 +286,22 @@ impl Editor {
     pub fn with(mut self, pictures: &Entity<Pictures>) -> Self {
         self.pictures = Some(pictures.clone());
         self
+    }
+
+    pub fn logging(mut self, log: &Log, spot: Option<Spot>) -> Self {
+        self.log = Some((log.clone(), spot));
+        self
+    }
+
+    /// No longer as wide as its text.
+    pub fn fix_width(&mut self, width: Pixels, cx: &mut Context<Self>) {
+        (self.width, self.fits) = (width, None);
+        cx.notify();
+    }
+
+    /// Whether all there is, which is something, is selected.
+    pub fn is_all_selected(&self) -> bool {
+        !self.rich.text.is_empty() && self.selection() == (0..self.rich.text.len())
     }
 
     pub fn cell(mut self, under: Option<Hsla>) -> Self {
@@ -345,14 +366,6 @@ impl Editor {
         (self.anchor, self.caret) = (0, self.rich.text.len());
     }
 
-    pub fn can_undo(&self) -> bool {
-        !self.undo.is_empty()
-    }
-
-    pub fn can_redo(&self) -> bool {
-        !self.redo.is_empty()
-    }
-
 
     pub fn state(&self) -> State {
         let chars = self.chars(&self.selection());
@@ -391,11 +404,35 @@ impl Editor {
     }
 
     fn remember(&mut self) {
+        if let Some((log, spot)) = &self.log {
+            return log.borrow_mut().push(Step::Text(*spot, self.rich.clone(), self.caret));
+        }
         self.undo.push((self.rich.clone(), self.caret));
         if self.undo.len() > UNDO_LIMIT {
             self.undo.remove(0);
         }
         self.redo.clear();
+    }
+
+    /// What was remembered last came to nothing.
+    fn forget(&mut self) {
+        match &self.log {
+            Some((log, _)) => drop(log.borrow_mut().undo.pop()),
+            None => drop(self.undo.pop()),
+        }
+    }
+
+    /// Puts back another text and its caret. Returns those there were.
+    pub fn restore(&mut self, rich: Rich, caret: usize, cx: &mut Context<Self>) -> (Rich, usize) {
+        let before = (std::mem::replace(&mut self.rich, rich), self.caret);
+        self.caret = caret.min(self.rich.text.len());
+        while !self.rich.text.is_char_boundary(self.caret) {
+            self.caret -= 1;
+        }
+        self.anchor = self.caret;
+        self.typing = None;
+        self.changed(cx);
+        before
     }
 
     fn changed(&mut self, cx: &mut Context<Self>) {
@@ -412,6 +449,7 @@ impl Editor {
         }
         // Letters typed one after another are undone together, by words.
         let goes_on = self.typing == Some(range.start) && range.is_empty() && text.graphemes(true).count() == 1 && !text.starts_with(char::is_whitespace);
+        let goes_on = goes_on && self.log.as_ref().is_none_or(|(log, spot)| log.borrow().is_writing(*spot));
         if !goes_on && self.marked.is_none() {
             self.remember();
         }
@@ -529,7 +567,7 @@ impl Editor {
                     self.anchor = self.caret;
                 }
                 None => {
-                    self.undo.pop();
+                    self.forget();
                     return;
                 }
             }
@@ -545,19 +583,12 @@ impl Editor {
     }
 
     pub fn step_history(&mut self, back: bool, cx: &mut Context<Self>) {
-        let (from, to) = if back { (&mut self.undo, &mut self.redo) } else { (&mut self.redo, &mut self.undo) };
-        let Some((rich, caret)) = from.pop() else {
-            cx.emit(Event::History(back));
-            return;
-        };
-        to.push((std::mem::replace(&mut self.rich, rich), self.caret));
-        self.caret = caret.min(self.rich.text.len());
-        while !self.rich.text.is_char_boundary(self.caret) {
-            self.caret -= 1;
+        if self.log.is_some() {
+            return cx.emit(Event::History(back));
         }
-        self.anchor = self.caret;
-        self.typing = None;
-        self.changed(cx);
+        let Some((rich, caret)) = (if back { &mut self.undo } else { &mut self.redo }).pop() else { return };
+        let before = self.restore(rich, caret, cx);
+        (if back { &mut self.redo } else { &mut self.undo }).push(before);
     }
 
     fn go(&mut self, to: usize, select: bool, cx: &mut Context<Self>) {
@@ -649,7 +680,7 @@ impl Editor {
                     self.changed(cx);
                     return;
                 }
-                self.undo.pop();
+                self.forget();
             }
         }
         if event.click_count >= 2 {

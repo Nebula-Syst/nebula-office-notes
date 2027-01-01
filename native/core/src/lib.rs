@@ -6,6 +6,7 @@ pub mod colors;
 pub mod dates;
 pub mod grid;
 pub mod icons;
+pub mod ink;
 mod icons_data;
 pub mod look;
 pub mod notes;
