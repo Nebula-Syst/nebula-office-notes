@@ -6,33 +6,14 @@ use gpui::{div, prelude::*, px, AnyElement, Context, FontWeight, SharedString, T
 use crate::menu::{row, Act, Item};
 use crate::theme::Theme;
 use crate::{icons, Shell};
-use notes_core::notes::read_page;
 use notes_core::parts::page_text;
 use notes_core::rich::find_tag;
-use notes_core::tags::{set_done, tags, Tagged};
+use notes_core::tags::{find, grouped, scope, set_done, summary, GROUPS, SCOPES};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Extra {
     Tags,
     Versions,
-}
-
-const GROUPS: [&str; 5] = ["Tag name", "Section", "Page title", "Date", "Note text"];
-const SCOPES: [&str; 4] = ["This page", "This section", "This notebook", "All notebooks"];
-
-/// A tag, and the page it is in.
-pub struct Found {
-    tag: Tagged,
-    page: String,
-    title: String,
-    section: String,
-    modified: String,
-}
-
-pub struct TagList {
-    pub group: usize,
-    pub scope: usize,
-    pub open: bool,
 }
 
 impl Shell {
@@ -46,31 +27,9 @@ impl Shell {
 
     pub fn find_tags(&mut self, cx: &mut Context<Self>) {
         self.save(cx);
-        let (notebook, section, page) = (self.notebook(), self.section, self.current.clone());
-        let mut pages = Vec::new();
-        for (i, s) in self.notes.sections.iter().enumerate().filter(|(_, s)| !s.locked) {
-            for p in &s.pages {
-                let inside = match self.list.scope {
-                    0 => Some(&p.id) == page.as_ref(),
-                    1 => i == section,
-                    2 => s.notebook == notebook,
-                    _ => true,
-                };
-                if inside {
-                    pages.push((p.id.clone(), p.title.clone(), s.name.clone(), p.modified.clone()));
-                }
-            }
-        }
+        let pages = scope(&self.notes, self.list.scope, self.section, self.current.as_deref());
         let root = self.root.clone();
-        let read = cx.background_executor().spawn(async move {
-            let Ok(files) = notes_core::Storage::open(root) else { return Vec::new() };
-            let mut all = Vec::new();
-            for (page, title, section, modified) in pages {
-                let Some(value) = read_page(&files, &page) else { continue };
-                all.extend(tags(&value).into_iter().map(|tag| Found { tag, page: page.clone(), title: if title.trim().is_empty() { "Untitled Page".into() } else { title.clone() }, section: section.clone(), modified: modified.clone() }));
-            }
-            all
-        });
+        let read = cx.background_executor().spawn(async move { find(root, pages) });
         self.finding = cx.spawn(async move |this, cx| {
             let found = read.await;
             // The window may have closed.
@@ -109,55 +68,11 @@ impl Shell {
         cx.notify();
     }
 
-    /// Those shown, by groups.
-    fn grouped(&self) -> Vec<(String, Vec<usize>)> {
-        let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
-        for (i, f) in self.tagged.iter().enumerate() {
-            let kind = find_tag(&f.tag.tag);
-            if self.list.open && (f.tag.done || !kind.is_some_and(|k| k.check)) {
-                continue;
-            }
-            let key = match self.list.group {
-                0 => kind.map_or_else(|| f.tag.tag.clone(), |k| k.label.into()),
-                1 => f.section.clone(),
-                2 => f.title.clone(),
-                3 => notes_core::dates::short(&f.modified),
-                _ => f.tag.text.chars().next().map_or_else(|| "#".into(), |c| c.to_uppercase().collect()),
-            };
-            match groups.iter_mut().find(|g| g.0 == key) {
-                Some(group) => group.1.push(i),
-                None => groups.push((key, vec![i])),
-            }
-        }
-        if self.list.group == 3 {
-            let newest = |g: &(String, Vec<usize>)| g.1.iter().map(|i| self.tagged[*i].modified.clone()).max();
-            groups.sort_by_key(|g| std::cmp::Reverse(newest(g)));
-        } else {
-            groups.sort_by_cached_key(|g| notes_core::parts::fold(&g.0));
-        }
-        groups
-    }
-
     pub fn summary_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let safe = |text: &str| text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
-        let group = std::mem::replace(&mut self.list.group, 0);
-        let html: String = self
-            .grouped()
-            .into_iter()
-            .map(|(name, items)| {
-                let rows = items.into_iter().map(|i| {
-                    let f = &self.tagged[i];
-                    let done = if find_tag(&f.tag.tag).is_some_and(|k| k.check) { format!(" data-done=\"{}\"", f.tag.done) } else { String::new() };
-                    format!("<p><span class=\"nt-tag\" data-tag=\"{}\"{done} contenteditable=\"false\"></span>{} (<a href=\"#page={}\">{}</a>)</p>", f.tag.tag, safe(&f.tag.text), f.page, safe(&f.title))
-                });
-                format!("<h2>{}</h2>{}", safe(&name), rows.collect::<String>())
-            })
-            .collect();
-        self.list.group = group;
-        if html.is_empty() {
-            return self.say("There are no tagged notes to summarize.", None, cx);
+        match summary(&self.tagged, self.list.open) {
+            Some(notes) => self.page_with("Tags Summary", notes, window, cx),
+            None => self.say("There are no tagged notes to summarize.", None, cx),
         }
-        self.page_with("Tags Summary", serde_json::json!([{ "id": "o-summary", "x": 48, "y": 140, "w": 640, "html": html }]), window, cx);
     }
 
     /// A new page with something in it.
@@ -260,7 +175,7 @@ impl Shell {
             .child(check)
             .child(div().flex().flex_wrap().gap(px(8.)).mt(px(8.)).mb(px(12.)).child(refresh).child(summary));
         let mut out = vec![controls.into_any_element()];
-        let groups = self.grouped();
+        let groups = grouped(&self.tagged, self.list);
         if groups.is_empty() {
             out.push(self.nothing("findTags", "No tagged notes found.", "", theme, cx));
         }

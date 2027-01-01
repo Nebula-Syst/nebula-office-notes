@@ -103,7 +103,7 @@ pub fn tools(tab: i32, a: &About) -> Vec<Tool> {
                 line(),
                 on("tag:todo", "todoDone", &|n| n.tags.iter().any(|t| t == "todo")),
                 menu("tags", "flag", "Tags", text),
-                base("findTags", "findTags", false),
+                base("findTags", "findTags", true),
                 line(),
                 base("dictate", "dictate", false),
                 line(),
@@ -147,7 +147,7 @@ pub fn tools(tab: i32, a: &About) -> Vec<Tool> {
             let mut all = vec![menu("paper", "pageColor", "Page Color", true)];
             all.extend(off(&["ruleLines"]));
             all.push(line());
-            all.extend(off(&["trash", "history"]));
+            all.extend([base("trash", "trash", true), base("history", "history", true)]);
             all.extend([base("zoom:out", "zoomOut", true), base("zoom:in", "zoomIn", true), base("zoom:100", "zoom100", true), base("zoom:fit", "pageWidth", true)]);
             all.push(line());
             all.push(menu("theme", ["monitor", "sun", "moon"][usize::from(a.theme).min(2)], "Theme", true));
@@ -199,13 +199,13 @@ pub fn items(id: &str, a: &About) -> (Vec<Item>, Vec<Color>) {
             if a.screen == 2 {
                 all.extend([row("undo", "Undo", "undo", a.undo.0), row("redo", "Redo", "redo", a.undo.1), line()]);
             }
-            all.extend([row("new-page", "New Page", "newPage", a.screen > 0 && a.open_section), row("new-section", "New Section", "newSection", true), row("new-notebook", "New Notebook", "notebook", true), line()]);
+            all.extend([row("new-page", "New Page", "newPage", a.screen > 0 && a.open_section), row("new-subpage", "New Subpage", "subpage", a.screen == 2), row("new-section", "New Section", "newSection", true), row("new-group", "New Section Group", "sectionGroup", true), row("new-notebook", "New Notebook", "notebook", true), line()]);
             all.push(match a.screen {
                 0 => row("rename", "Rename Notebook", "penLine", true),
                 _ => row("rename", "Rename Section", "penLine", a.screen == 1),
             });
             all.push(row("copy-page", "Copy Page as Text", "copy", a.screen == 2));
-            all.extend([row("import", "Import...", "upload", false), row("export", "Export", "download", false), row("save", "Save Now", "sync", true), line(), head("Theme")]);
+            all.extend([row("import", "Import...", "upload", false), row("export", "Export", "download", false), row("save", "Save Now", "sync", true), line(), row("trash", "Deleted Notes", "trash", true), row("lock-all", "Lock All Protected Sections", "lock", true), line(), head("Theme")]);
             all.extend(themes());
             all
         }

@@ -10,6 +10,8 @@ export struct Row {
     selected: bool,
     group: bool,
     locked: bool,
+    // Protected, with its password given.
+    open: bool,
     // 0 nothing under it, 1 shown, 2 folded
     twisty: int,
 }
@@ -114,7 +116,44 @@ export struct Item {
     kind: int,
     checked: bool,
     can: bool,
+    danger: bool,
+    // Opens another menu.
+    more: bool,
 }
+
+// What is asked over everything.
+export struct Panel {
+    title: string,
+    message: string,
+    hint: string,
+    error: string,
+    fields: [string],
+    secret: bool,
+    // Takes the whole screen.
+    full: bool,
+    // Said when it has a list and there is nothing in it.
+    empty: string,
+}
+
+export struct Answer { id: string, label: string, main: bool, danger: bool }
+
+export struct Choice {
+    // 0 a row, 1 a heading, 2 a box that opens a menu, 3 a box to tick, 4 text
+    kind: int,
+    id: string,
+    title: string,
+    note: string,
+    icon: image,
+    swatch: color,
+    indent: length,
+    on: bool,
+    can: bool,
+    // 0 no box, 1 not done, 2 done
+    tick: int,
+    answers: [Answer],
+}
+
+export struct Said { id: int, text: string, act: string, bad: bool }
 
 export global Look {
     // 0 the system's, 1 light, 2 dark
@@ -164,6 +203,7 @@ export global Art {
     in property <image> check;
     in property <image> group;
     in property <image> lock;
+    in property <image> unlock;
     // In its own colors.
     in property <image> share;
 }
@@ -228,7 +268,66 @@ component Tap inherits Rectangle {
     touch := TouchArea { clicked => { root.clicked(); } }
 }
 
+// A touch, or a long one, which a mouse makes with its other button.
+component Press inherits TouchArea {
+    callback tapped;
+    callback held(length, length);
+    property <bool> long;
+    pointer-event(event) => {
+        if (event.kind == PointerEventKind.down) {
+            long = event.button == PointerEventButton.right;
+            if (long) { root.held(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y); }
+        }
+    }
+    clicked => { if (!long) { root.tapped(); } }
+    Timer {
+        interval: 500ms;
+        running: root.pressed && !long;
+        triggered => {
+            long = true;
+            root.held(root.absolute-position.x + root.mouse-x, root.absolute-position.y + root.mouse-y);
+        }
+    }
+}
+
+component Button inherits Rectangle {
+    in property <string> label;
+    in property <bool> main;
+    in property <bool> danger;
+    in property <bool> small;
+    callback clicked;
+    property <color> back: danger ? Look.danger : Look.accent;
+    min-width: text.preferred-width + (small ? 20px : 28px);
+    height: small ? 32px : 40px;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: main ? back : Look.line-strong;
+    background: main ? back : touch.pressed ? Look.active : Look.input;
+    accessible-role: button;
+    accessible-label: label;
+    accessible-action-default => { root.clicked(); }
+    text := Text {
+        text: label;
+        font-size: small ? 12px : 14px;
+        font-weight: 500;
+        color: main ? (Look.dark ? #1f1f1f : #ffffff) : danger ? Look.danger : Look.text;
+    }
+    touch := TouchArea { clicked => { root.clicked(); } }
+}
+
+component Box inherits Rectangle {
+    in property <bool> on;
+    width: 18px;
+    height: 18px;
+    border-radius: 3px;
+    border-width: 1px;
+    border-color: on ? Look.accent : Look.text3;
+    background: on ? Look.accent : transparent;
+    if on: Glyph { size: 14px; source: Art.check; colorize: Look.dark ? #1f1f1f : #ffffff; }
+}
+
 component Field inherits Rectangle {
+    in property <bool> secret;
     in property <string> hint;
     in-out property <string> text <=> input.text;
     in property <length> size: 13px;
@@ -239,7 +338,9 @@ component Field inherits Rectangle {
     callback left;
     min-height: input.preferred-height;
     clip: true;
-    init => { if (grabs) { input.focus(); input.select-all(); } }
+    // What made it appear may still take the keyboard back when it ends.
+    property <bool> settled;
+    Timer { interval: 20ms; running: grabs && !settled; triggered => { settled = true; input.focus(); input.select-all(); } }
     input := TextInput {
         width: 100%;
         height: 100%;
@@ -247,6 +348,7 @@ component Field inherits Rectangle {
         font-size: size;
         font-weight: weight;
         single-line: true;
+        input-type: secret ? InputType.password : InputType.text;
         vertical-alignment: center;
         selection-background-color: Look.selection;
         edited => { root.edited(self.text); }
@@ -258,15 +360,19 @@ component Field inherits Rectangle {
 
 component List inherits ListView {
     in property <[Row]> rows;
+    // The one whose name is being written.
+    in property <string> naming;
     callback open(int);
     callback fold(int);
+    callback held(string, length, length);
+    callback named(string, string);
     for row[i] in rows: Rectangle {
         height: 48px;
         background: row.selected ? Look.selected : touch.pressed ? Look.active : transparent;
         accessible-role: list-item;
         accessible-label: row.title;
         accessible-action-default => { root.open(i); }
-        touch := TouchArea { clicked => { root.open(i); } }
+        touch := Press { tapped => { root.open(i); } held(x, y) => { root.held(row.id, x, y); } }
         HorizontalLayout {
             padding-left: 8px + row.indent;
             padding-right: 12px;
@@ -282,7 +388,15 @@ component List inherits ListView {
                 alignment: center;
                 Rectangle { width: 6px; height: 22px; border-radius: 3px; background: row.color; }
             }
-            Text {
+            if naming == row.id: Field {
+                text: row.faint ? "" : row.title;
+                size: 16px;
+                grabs: true;
+                horizontal-stretch: 1;
+                accepted => { root.named(row.id, self.text); }
+                left => { root.named(row.id, self.text); }
+            }
+            if naming != row.id: Text {
                 text: row.title;
                 color: row.faint ? Look.text3 : Look.text;
                 font-size: 16px;
@@ -291,7 +405,7 @@ component List inherits ListView {
                 vertical-alignment: center;
                 horizontal-stretch: 1;
             }
-            if row.locked: VerticalLayout { alignment: center; Glyph { size: 14px; source: Art.lock; colorize: Look.text3; } }
+            if row.locked || row.open: VerticalLayout { alignment: center; Glyph { size: 14px; source: row.open ? Art.unlock : Art.lock; colorize: Look.text3; } }
         }
     }
 }
@@ -432,6 +546,19 @@ export component App inherits Window {
     in property <[Hit]> hits;
     in property <bool> searched;
     in property <string> error;
+    // The row whose name is being written.
+    in-out property <string> naming;
+    in property <[Panel]> panel;
+    in property <[Choice]> choices;
+    in property <[Answer]> answers;
+    in property <[Said]> said;
+    in-out property <string> typed1;
+    in-out property <string> typed2;
+    callback held(string, length, length);
+    callback named(string, string);
+    callback answer(string);
+    callback typed;
+    callback unsaid(int);
     // The title bar's name is being changed.
     in-out property <bool> renaming;
 
@@ -517,6 +644,10 @@ export component App inherits Window {
     callback moved(int, int, int);
     callback choose-tab(int);
     callback open-menu(string);
+    public function menu-at(x: length, y: length) {
+        menu-x = x;
+        menu-y = y;
+    }
     callback run(string, int, int);
     callback pick-color(int, int, int);
 
@@ -671,7 +802,7 @@ export component App inherits Window {
                         touch := TouchArea { clicked => { root.open("notebooks", self.absolute-position.x, self.absolute-position.y + 38px); } }
                     }
                 }
-                List { rows: sections; open(i) => { root.open-section(i); } fold(i) => { root.fold-section(i); } }
+                List { rows: sections; naming: root.naming; open(i) => { root.open-section(i); } fold(i) => { root.fold-section(i); } held(id, x, y) => { root.held(id, x, y); } named(id, name) => { root.named(id, name); } }
                 Add { label: "Add section"; clicked => { root.new-section(); } }
             }
         }
@@ -684,7 +815,7 @@ export component App inherits Window {
                     sort := Tap { x: parent.width - 42px; icon: Art.sort; label: "Sort pages"; size: 18px; clicked => { root.open("sort", sort.absolute-position.x, sort.absolute-position.y + 40px); } }
                 }
                 if pages.length == 0: HorizontalLayout { padding-left: 14px; padding-right: 14px; Text { text: "No pages in this section. Press Add page to start one."; color: Look.text3; font-size: 13px; wrap: word-wrap; } }
-                List { rows: pages; open(i) => { root.open-page(i); } fold(i) => { root.fold-page(i); } }
+                List { rows: pages; naming: root.naming; open(i) => { root.open-page(i); } fold(i) => { root.fold-page(i); } held(id, x, y) => { root.held(id, x, y); } named(id, name) => { root.named(id, name); } }
                 Add { label: "Add page"; clicked => { root.new-page(); } }
             }
         }
@@ -1115,6 +1246,147 @@ export component App inherits Window {
         }
     }
 
+    for panel in panel: Rectangle {
+        background: #00000052;
+        TouchArea { }
+        card := Rectangle {
+            property <length> room: root.height - root.safe-area-insets.top - max(root.safe-area-insets.bottom, root.virtual-keyboard-size.height);
+            width: panel.full ? root.width : min(420px, root.width - 24px);
+            height: panel.full ? room : min(room - 24px, inside.preferred-height);
+            y: root.safe-area-insets.top + (room - self.height) / 2;
+            border-radius: panel.full ? 0px : 10px;
+            border-width: panel.full ? 0px : 1px;
+            border-color: Look.card-line;
+            background: panel.full ? Look.pane : Look.menu;
+            clip: true;
+            inside := VerticalLayout {
+                HorizontalLayout {
+                    padding-left: 20px;
+                    padding-right: 10px;
+                    padding-top: 10px;
+                    Text { text: panel.title; color: Look.text; font-size: 16px; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                    Tap { icon: Art.close; label: "Close"; size: 16px; clicked => { root.answer("close"); } }
+                }
+                VerticalLayout {
+                    padding-left: 20px;
+                    padding-right: 20px;
+                    padding-top: 6px;
+                    padding-bottom: 6px;
+                    spacing: 6px;
+                    if panel.message != "": Text { text: panel.message; color: Look.text2; font-size: 14px; wrap: word-wrap; }
+                    for label[i] in panel.fields: VerticalLayout {
+                        padding-top: 4px;
+                        spacing: 6px;
+                        if label != "": Text { text: label; color: Look.text2; font-size: 12px; font-weight: 600; }
+                        Rectangle {
+                            height: 40px;
+                            border-width: 1px;
+                            border-color: Look.line-strong;
+                            border-radius: 6px;
+                            background: Look.input;
+                            Field {
+                                x: 10px;
+                                width: parent.width - 20px;
+                                height: 100%;
+                                text: i == 0 ? typed1 : typed2;
+                                hint: label == "" ? "Search" : "";
+                                size: 15px;
+                                secret: panel.secret;
+                                grabs: i == 0;
+                                edited(text) => {
+                                    if (i == 0) { typed1 = text; } else { typed2 = text; }
+                                    root.typed();
+                                }
+                                accepted => { root.answer("ok"); }
+                            }
+                        }
+                    }
+                    if panel.hint != "": Text { text: panel.hint; color: Look.text3; font-size: 12px; wrap: word-wrap; }
+                    if panel.error != "": Text { text: panel.error; color: Look.danger; font-size: 12px; wrap: word-wrap; }
+                }
+                if panel.empty != "" && choices.length == 0: VerticalLayout {
+                    padding: 24px;
+                    vertical-stretch: 1;
+                    Text { text: panel.empty; color: Look.text3; font-size: 13px; wrap: word-wrap; horizontal-alignment: center; }
+                }
+                if choices.length > 0: Flickable {
+                    vertical-stretch: 1;
+                    min-height: min(rows.preferred-height, 80px);
+                    preferred-height: min(rows.preferred-height, 420px);
+                    content-height: rows.preferred-height;
+                    rows := VerticalLayout {
+                        width: parent.width;
+                        for choice in choices: Rectangle {
+                            height: line.preferred-height;
+                            background: choice.on ? Look.accent.with-alpha(0.14) : press.pressed && choice.can ? Look.active : transparent;
+                            press := TouchArea {
+                                enabled: choice.can;
+                                clicked => {
+                                    root.menu-at(self.absolute-position.x + 20px, self.absolute-position.y + self.height);
+                                    root.answer(choice.id);
+                                }
+                            }
+                            if choice.kind == 0 && choice.note != "": Rectangle { y: parent.height - 1px; height: 1px; background: Look.card-line; }
+                            line := HorizontalLayout {
+                                padding-left: 20px + choice.indent;
+                                padding-right: 16px;
+                                padding-top: choice.kind == 1 ? 12px : choice.kind == 4 ? 4px : 9px;
+                                padding-bottom: choice.kind == 1 ? 4px : 9px;
+                                spacing: 10px;
+                                if choice.tick > 0: VerticalLayout {
+                                    alignment: center;
+                                    Box {
+                                        on: choice.tick == 2;
+                                        if choice.kind == 0: TouchArea { x: -12px; y: -12px; width: 42px; height: 42px; clicked => { root.answer("tick-" + choice.id); } }
+                                    }
+                                }
+                                if choice.icon.width > 0 && choice.tick == 0: VerticalLayout { alignment: center; Image { width: 18px; height: 18px; source: choice.icon; } }
+                                if choice.swatch.alpha > 0: VerticalLayout { alignment: center; Rectangle { width: 6px; height: 18px; border-radius: 3px; background: choice.swatch; } }
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    alignment: center;
+                                    spacing: 3px;
+                                    if choice.kind == 2: Text { text: choice.title; color: Look.text2; font-size: 12px; font-weight: 600; }
+                                    if choice.kind == 2: Rectangle {
+                                        height: 38px;
+                                        border-width: 1px;
+                                        border-color: Look.line-strong;
+                                        border-radius: 6px;
+                                        background: Look.input;
+                                        HorizontalLayout {
+                                            padding-left: 10px;
+                                            padding-right: 10px;
+                                            Text { text: choice.note; color: Look.text; font-size: 14px; vertical-alignment: center; horizontal-stretch: 1; }
+                                            VerticalLayout { alignment: center; Glyph { size: 14px; source: Art.down; colorize: Look.text3; } }
+                                        }
+                                    }
+                                    if choice.kind != 2: Text {
+                                        text: choice.title;
+                                        color: choice.kind == 1 || (!choice.can && choice.kind == 0) ? Look.text3 : choice.on ? Look.accent-text : Look.text;
+                                        font-size: choice.kind == 1 ? 11px : 14px;
+                                        font-weight: choice.kind == 1 || choice.on ? 600 : 400;
+                                        wrap: word-wrap;
+                                    }
+                                    if choice.kind != 2 && choice.note != "": Text { text: choice.note; color: Look.text3; font-size: 11px; wrap: word-wrap; }
+                                }
+                                for answer in choice.answers: VerticalLayout { alignment: center; Button { small: true; label: answer.label; danger: answer.danger; clicked => { root.answer(answer.id); } } }
+                            }
+                        }
+                    }
+                }
+                if answers.length > 0: HorizontalLayout {
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    padding-top: 10px;
+                    padding-bottom: 14px;
+                    spacing: 8px;
+                    alignment: end;
+                    for answer in answers: Button { label: answer.label; main: answer.main; danger: answer.danger; clicked => { root.answer(answer.id); } }
+                }
+            }
+        }
+    }
+
     if items.length > 0 || swatches.length > 0: Rectangle {
         TouchArea { clicked => { root.open-menu(""); } }
         Rectangle {
@@ -1171,10 +1443,39 @@ export component App inherits Window {
                                     if !item.checked && item.swatch.alpha > 0: Rectangle { width: 14px; height: 14px; border-radius: 3px; background: item.swatch; }
                                 }
                             }
-                            Text { text: item.label; color: item.can ? Look.text : Look.disabled; font-size: 14px; overflow: elide; vertical-alignment: center; horizontal-stretch: 1; }
+                            Text { text: item.label; color: !item.can ? Look.disabled : item.danger ? Look.danger : Look.text; font-size: 14px; overflow: elide; vertical-alignment: center; horizontal-stretch: 1; }
+                            if item.more: VerticalLayout { alignment: center; Glyph { size: 14px; source: Art.right; colorize: Look.text3; } }
                         }
                         item-touch := TouchArea { enabled: item.kind == 0 && item.can; clicked => { root.run(item.id, root.from, root.to); } }
                     }
+                }
+            }
+        }
+    }
+
+    VerticalLayout {
+        x: 0;
+        y: root.height - self.height - 16px - max(root.safe-area-insets.bottom, root.virtual-keyboard-size.height) - (screen < 2 ? 56px : 0px);
+        width: 100%;
+        height: self.preferred-height;
+        spacing: 8px;
+        for one in said: HorizontalLayout {
+            alignment: center;
+            Rectangle {
+                width: min(root.width - 24px, words.preferred-width);
+                border-radius: 8px;
+                background: one.bad ? Look.danger : Look.dark ? #f0f0f0 : #2b2b2b;
+                words := HorizontalLayout {
+                    padding-left: 14px;
+                    padding-right: 4px;
+                    spacing: 6px;
+                    Text { text: one.text; color: Look.dark ? #1f1f1f : #ffffff; font-size: 13px; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1; }
+                    if one.act != "": Rectangle {
+                        width: act.preferred-width + 16px;
+                        act := Text { text: "Undo"; color: Look.dark ? #1f1f1f : #ffffff; font-size: 13px; font-weight: 700; }
+                        TouchArea { clicked => { root.unsaid(one.id); root.answer(one.act); } }
+                    }
+                    Tap { icon: Art.close; label: "Dismiss"; size: 14px; tint: Look.dark ? #1f1f1f : #ffffff; clicked => { root.unsaid(one.id); } }
                 }
             }
         }

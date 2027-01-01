@@ -139,6 +139,13 @@ fn encode(c: char, out: &mut String) {
     }
 }
 
+/// Text as it goes in a page.
+pub fn escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    text.chars().for_each(|c| encode(c, &mut out));
+    out
+}
+
 /// The value of an attribute in a tag as written.
 pub fn attr(tag: &str, name: &str) -> Option<String> {
     let at = tag.find(&format!(" {name}=\""))? + name.len() + 3;

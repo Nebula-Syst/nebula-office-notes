@@ -2,8 +2,8 @@
 
 use serde_json::{json, Value};
 
-use crate::notes::text;
-use crate::rich::{attr, name, tokens, Token};
+use crate::notes::{read_page, text, Meta, Notes, Section};
+use crate::rich::{escape, find_tag, attr, name, tokens, Token};
 
 pub struct Tagged {
     pub tag: String,
@@ -83,6 +83,108 @@ pub fn set_done(page: &mut Value, which: &Tagged, done: bool) -> bool {
     };
     outline["html"] = json!([&html[..at], &new, &html[at + raw.len()..]].concat());
     true
+}
+
+pub const GROUPS: [&str; 5] = ["Tag name", "Section", "Page title", "Date", "Note text"];
+pub const SCOPES: [&str; 4] = ["This page", "This section", "This notebook", "All notebooks"];
+
+/// A tag, and the page it is in.
+pub struct Found {
+    pub tag: Tagged,
+    pub page: String,
+    pub title: String,
+    pub section: String,
+    pub modified: String,
+}
+
+impl Found {
+    pub fn check(&self) -> bool {
+        find_tag(&self.tag.tag).is_some_and(|k| k.check)
+    }
+}
+
+/// What the summary shows: how it is grouped, where it looks, and whether
+/// only what is not done.
+#[derive(Clone, Copy)]
+pub struct Options {
+    pub group: usize,
+    pub scope: usize,
+    pub open: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self { group: 0, scope: 2, open: false }
+    }
+}
+
+/// The pages to look in: their id, title, section and when they changed.
+pub fn scope(notes: &Notes, scope: usize, section: usize, page: Option<&str>) -> Vec<[String; 4]> {
+    let notebook = notes.sections.get(section).map(|s| s.notebook);
+    let of = |(i, s): (usize, &Section)| -> Vec<[String; 4]> {
+        let inside = |p: &&Meta| match scope {
+            0 => Some(p.id.as_str()) == page,
+            1 => i == section,
+            2 => Some(s.notebook) == notebook,
+            _ => true,
+        };
+        s.pages.iter().filter(inside).map(|p| [p.id.clone(), if p.title.trim().is_empty() { "Untitled Page".into() } else { p.title.clone() }, s.name.clone(), p.modified.clone()]).collect()
+    };
+    notes.sections.iter().enumerate().filter(|(_, s)| !s.locked).flat_map(of).collect()
+}
+
+/// Reads the tags of those pages, one page in memory at a time.
+pub fn find(root: std::path::PathBuf, pages: Vec<[String; 4]>) -> Vec<Found> {
+    let Ok(files) = crate::Storage::open(root) else { return Vec::new() };
+    let mut all = Vec::new();
+    for [page, title, section, modified] in pages {
+        let Some(value) = read_page(&files, &page) else { continue };
+        all.extend(tags(&value).into_iter().map(|tag| Found { tag, page: page.clone(), title: title.clone(), section: section.clone(), modified: modified.clone() }));
+    }
+    all
+}
+
+/// The groups there are, and the places of their tags in the list.
+pub fn grouped(found: &[Found], options: Options) -> Vec<(String, Vec<usize>)> {
+    let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+    for (i, f) in found.iter().enumerate() {
+        if options.open && (f.tag.done || !f.check()) {
+            continue;
+        }
+        let key = match options.group {
+            0 => find_tag(&f.tag.tag).map_or_else(|| f.tag.tag.clone(), |k| k.label.into()),
+            1 => f.section.clone(),
+            2 => f.title.clone(),
+            3 => crate::dates::short(&f.modified),
+            _ => f.tag.text.chars().next().map_or_else(|| "#".into(), |c| c.to_uppercase().collect()),
+        };
+        match groups.iter_mut().find(|g| g.0 == key) {
+            Some(group) => group.1.push(i),
+            None => groups.push((key, vec![i])),
+        }
+    }
+    if options.group == 3 {
+        groups.sort_by_cached_key(|g| std::cmp::Reverse(g.1.iter().map(|i| found[*i].modified.clone()).max()));
+    } else {
+        groups.sort_by_cached_key(|g| crate::parts::fold(&g.0));
+    }
+    groups
+}
+
+/// The notes of a page with all of them.
+pub fn summary(found: &[Found], open: bool) -> Option<Value> {
+    let html: String = grouped(found, Options { group: 0, scope: 0, open })
+        .into_iter()
+        .map(|(name, items)| {
+            let rows = items.into_iter().map(|i| {
+                let f = &found[i];
+                let done = if f.check() { format!(" data-done=\"{}\"", f.tag.done) } else { String::new() };
+                format!("<p><span class=\"nt-tag\" data-tag=\"{}\"{done} contenteditable=\"false\"></span>{} (<a href=\"#page={}\">{}</a>)</p>", f.tag.tag, escape(&f.tag.text), f.page, escape(&f.title))
+            });
+            format!("<h2>{}</h2>{}", escape(&name), rows.collect::<String>())
+        })
+        .collect();
+    (!html.is_empty()).then(|| json!([{ "id": "o-summary", "x": 48, "y": 140, "w": 640, "html": html }]))
 }
 
 #[cfg(test)]

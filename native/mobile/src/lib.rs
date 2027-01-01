@@ -3,6 +3,7 @@
 mod art;
 mod draw;
 mod menu;
+mod organize;
 mod page;
 
 use std::cell::RefCell;
@@ -11,7 +12,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use notes_core::colors;
 use notes_core::ink::{self, Kit, Tool as Kind};
@@ -30,6 +31,7 @@ const SAVE_AFTER: Duration = Duration::from_millis(700);
 const TRY_AGAIN: Duration = Duration::from_secs(5);
 
 const ZOOMS: [f32; 13] = [0.25, 0.5, 0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0];
+const SORTS: [Sort; 4] = [Sort::Manual, Sort::Created, Sort::Modified, Sort::Name];
 const RECENT: usize = 50;
 /// What this app remembers, beside the notes.
 const PREFS: &str = "native.json";
@@ -63,6 +65,20 @@ struct State {
     letters: &'static str,
     menu: String,
     kit: Kit,
+    prefs: Value,
+    /// What is asked over the app, the last one on top.
+    asked: Vec<organize::Asked>,
+    said: usize,
+    /// What a menu or a panel is about; the page on screen if none.
+    target: Option<String>,
+    /// The page a new one goes beside.
+    beside: Option<String>,
+    list: notes_core::tags::Options,
+    tagged: Vec<notes_core::tags::Found>,
+    /// The tags another thread has read.
+    reading: Arc<Mutex<Option<Vec<notes_core::tags::Found>>>>,
+    used: Instant,
+    locking: Timer,
 }
 
 type Shared = Rc<RefCell<State>>;
@@ -152,6 +168,7 @@ impl State {
             selected: i == self.section && s.group.is_none(),
             group: s.group.is_some(),
             locked: s.locked,
+            open: s.protected && !s.locked,
             twisty: s.group.map_or(0, |folded| if folded { 2 } else { 1 }),
             ..Default::default()
         });
@@ -236,9 +253,9 @@ impl State {
             let here = self.notebook();
             items.extend(self.notes.notebooks().iter().enumerate().map(|(i, n)| Item { swatch: art::color(colors::section(&n.color, self.dark)), checked: i == here, ..row(format!("notebook:{i}"), &n.name) }));
             items.push(Item { kind: 1, ..Default::default() });
-            items.push(Item { icon: art::command("plus", self.dark, false), ..row("new-notebook".into(), "Add Notebook") });
-            items.push(Item { icon: art::command("penLine", self.dark, false), ..row("rename".into(), "Rename Notebook") });
+            items.extend(self.notebook_items());
         }
+        items.extend(self.context_items(id));
         ui.set_swatches(model(swatches));
         ui.set_items(model(items));
     }
@@ -299,6 +316,7 @@ impl State {
 
     /// Writes what was edited. False if it couldn't.
     fn save(&mut self) -> bool {
+        self.used = Instant::now();
         let Some(page) = self.page.as_mut().filter(|_| self.dirty) else { return true };
         let saved = self.notes.save(&mut page.commit());
         if self.told("Could not save", saved).is_none() {
@@ -311,9 +329,11 @@ impl State {
         true
     }
 
-    fn remember(&self) {
-        let prefs = json!({ "theme": self.theme, "ribbon": true, "inkToShape": self.kit.to_shape });
-        self.told("Could not save the settings", self.notes.files.write(PREFS, prefs.to_string().as_bytes()));
+    fn remember(&mut self) {
+        for (key, value) in [("theme", json!(self.theme)), ("inkToShape", json!(self.kit.to_shape)), ("sort", json!(SORTS.iter().position(|s| *s == self.sort)))] {
+            self.prefs[key] = value;
+        }
+        self.told("Could not save the settings", self.notes.files.write(PREFS, self.prefs.to_string().as_bytes()));
     }
 
     /// How big the paper is, and what the tools show over it.
@@ -439,15 +459,16 @@ impl State {
         }
     }
 
-    fn new_page(&mut self) {
+    fn new_page(&mut self, sub: bool) -> Option<String> {
         let can = self.notes.sections.get(self.section).is_some_and(|s| !s.locked && s.group.is_none());
+        let beside = self.beside.take().or_else(|| self.page.as_ref().map(|p| p.id().to_owned()));
         if !can || !self.save() {
-            return;
+            return None;
         }
-        let added = self.notes.add_page(self.section);
-        if let Some(id) = self.told("Could not create the page", added) {
-            self.open(&id);
-        }
+        let added = self.notes.add_page_by(self.section, beside.as_deref(), sub);
+        let id = self.told("Could not create the page", added)?;
+        self.open(&id);
+        Some(id)
     }
 
     /// Adds a section, or a notebook with its first one, and asks its name.
@@ -458,10 +479,14 @@ impl State {
         let added = if notebook { self.notes.add_notebook() } else { self.notes.add_section(self.notebook()) };
         if let Some(section) = self.told("Could not create it", added) {
             self.section = section;
-            self.leave(i32::from(!notebook));
+            self.leave(0);
             if let Some(ui) = self.ui() {
                 ui.set_view(0);
-                ui.set_renaming(true);
+                if notebook {
+                    ui.set_renaming(true);
+                } else {
+                    ui.set_naming(self.notes.sections[section].id.as_str().into());
+                }
             }
         }
     }
@@ -491,7 +516,7 @@ fn command(state: &Shared, id: &str) -> bool {
     let Some(ui) = s.ui() else { return true };
     let (what, value) = id.split_once(':').unwrap_or((id, ""));
     match what {
-        "new-page" => s.new_page(),
+        "new-page" => _ = s.new_page(false),
         "new-section" => s.new_section(false),
         "new-notebook" => s.new_section(true),
         "rename" => ui.set_renaming(true),
@@ -515,7 +540,8 @@ fn command(state: &Shared, id: &str) -> bool {
             state.borrow().show_tools();
         }
         "sort" => {
-            s.sort = [Sort::Manual, Sort::Created, Sort::Modified, Sort::Name][value.parse::<usize>().unwrap_or(0).min(3)];
+            s.sort = SORTS[value.parse::<usize>().unwrap_or(0).min(3)];
+            s.remember();
             s.show_pages();
         }
         "notebook" => {
@@ -743,6 +769,7 @@ fn draw_art(art: &Art) {
     art.set_check(icon("check"));
     art.set_group(icon("sectionGroup"));
     art.set_lock(icon("lock"));
+    art.set_unlock(icon("unlock"));
 }
 
 pub fn run(root: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
@@ -764,13 +791,23 @@ pub fn run(root: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
         saving: Timer::default(),
         search: Arc::default(),
         found: Arc::default(),
-        sort: Sort::Manual,
+        sort: SORTS[prefs["sort"].as_u64().unwrap_or(0).min(3) as usize],
         theme,
         dark: false,
         marker: "#fff176",
         letters: "#c00000",
         menu: String::new(),
         kit: Kit { to_shape: prefs["inkToShape"] == true, ..Kit::default() },
+        prefs,
+        asked: Vec::new(),
+        said: 0,
+        target: None,
+        beside: None,
+        list: Default::default(),
+        tagged: Vec::new(),
+        reading: Arc::default(),
+        used: Instant::now(),
+        locking: Timer::default(),
     }));
     state.borrow_mut().show_all();
 
@@ -792,7 +829,10 @@ pub fn run(root: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
         let Some(section) = s.row_section(i) else { return };
         if s.notes.sections[section].group.is_some() {
             s.fold_section(section);
-        } else if !s.notes.sections[section].locked {
+        } else if s.notes.sections[section].locked {
+            let id = s.notes.sections[section].id.clone();
+            s.ask_password(&id, None);
+        } else {
             s.section = section;
             s.leave(1);
         }
@@ -872,7 +912,7 @@ pub fn run(root: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     let s = state.clone();
     ui.on_run(move |id, from, to| {
         s.borrow_mut().show_menu("");
-        if !command(&s, &id) {
+        if !organize::command(&s, &id) && !command(&s, &id) {
             format(&s, &id, from as usize..to as usize);
         }
     });
@@ -936,7 +976,35 @@ pub fn run(root: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
         }
     });
     let s = state.clone();
-    ui.on_new_page(move || s.borrow_mut().new_page());
+    ui.on_new_page(move || {
+        s.borrow_mut().new_page(false);
+    });
+    let s = state.clone();
+    ui.on_held(move |id, x, y| {
+        let mut s = s.borrow_mut();
+        let Some(ui) = s.ui() else { return };
+        s.target = Some(id.into());
+        ui.invoke_menu_at(x, y);
+        s.show_menu("context");
+    });
+    let s = state.clone();
+    ui.on_named(move |id, name| organize::named(&s, &id, &name));
+    let s = state.clone();
+    ui.on_answer(move |id| {
+        organize::command(&s, &id);
+    });
+    let s = state.clone();
+    ui.on_typed(move || {
+        if let Ok(mut s) = s.try_borrow_mut() {
+            s.show_asked(false);
+        }
+    });
+    let weak = ui.as_weak();
+    ui.on_unsaid(move |id| {
+        if let Some(ui) = weak.upgrade() {
+            ui.set_said(model(ui.get_said().iter().filter(|s| s.id != id).collect()));
+        }
+    });
     let s = state.clone();
     ui.on_back(move || {
         let mut s = s.borrow_mut();
