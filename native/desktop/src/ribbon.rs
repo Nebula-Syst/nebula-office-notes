@@ -4,6 +4,7 @@ use gpui::{div, prelude::*, px, AnyElement, App, Context, Div, Focusable, FontWe
 
 use crate::editor::{self, color, Format, State};
 use crate::menu::{row, Act, Item, View};
+use crate::page::{Change, Select};
 use crate::theme::{self, Theme};
 use crate::{icons, Shell};
 use notes_core::colors;
@@ -11,7 +12,10 @@ use notes_core::look::Align;
 use notes_core::notes::Sort;
 use notes_core::rich::NOTE_TAGS;
 
-pub const TABS: [&str; 5] = ["Home", "Insert", "Draw", "View", "Help"];
+const TABS: [&str; 6] = ["Home", "Insert", "Draw", "View", "Help", "Table"];
+/// The tab that is there only in a table.
+pub const TABLE: usize = 5;
+const SHADES: [&str; 6] = ["#f2f2f2", "#d9d9d9", "#dce9f8", "#fde7d6", "#e0f2e0", "#ece2f6"];
 const SUB: Format = Format::Inline(&["sub"]);
 const SUP: Format = Format::Inline(&["sup"]);
 const STYLES: [(&str, &str, &str); 9] = [
@@ -415,10 +419,15 @@ impl Shell {
             vec![self.named("time", "Time", "Time", "", can.then_some(Act::Time), now, cx)],
             vec![self.named("dateTime", "Date & Time", "Date & Time", "", can.then_some(Act::DateTime), now, cx)],
         ]);
+        let page = self.page.is_some();
+        let hanging = self.menu("table", theme, cx);
+        let table = self.big("table", "Table", &["Table"], page.then_some(Act::Menu("table")), false, now, cx).children(hanging).into_any_element();
+        let file = self.big("file", "Attach File", &["File"], page.then_some(Act::Files(true)), false, now, cx).into_any_element();
+        let picture = self.big("picture", "Pictures", &["Picture"], page.then_some(Act::Files(false)), false, now, cx).into_any_element();
         vec![
-            group(vec![b("table", "Table", &["Table"], cx)], true, theme),
-            group(vec![b("file", "Attach File", &["File"], cx), b("printout", "File Printout", &["Printout"], cx)], false, theme),
-            group(vec![b("picture", "Pictures", &["Picture"], cx), b("screenshot", "Screenshot", &["Screenshot"], cx)], false, theme),
+            group(vec![table], true, theme),
+            group(vec![file, b("printout", "File Printout", &["Printout"], cx)], false, theme),
+            group(vec![picture, b("screenshot", "Screenshot", &["Screenshot"], cx)], false, theme),
             group(vec![b("link", "Link", &["Link"], cx)], false, theme),
             group(vec![b("equation", "Equation", &["Equation"], cx)], false, theme),
             group(vec![stamps], false, theme),
@@ -440,6 +449,44 @@ impl Shell {
             group(vec![self.gallery("pens", false, pens, theme, cx), b("palette", "Color & Thickness", &["Color &", "Thickness"], cx)], false, theme),
             group(vec![self.shapes(now, cx), b("inkToShape", "Ink to Shape", &["Ink to", "Shape"], cx)], false, theme),
             group(vec![b("trash", "Delete", &["Delete"], cx)], false, theme),
+        ]
+    }
+
+    fn table(&self, now: &Now, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let theme = now.theme;
+        let (lines, header, _) = self.page.as_ref().and_then(|p| p.read(cx).table()).unwrap_or((true, false, Align::Left));
+        let b = |icon, label, lines: &[&'static str], act: Act, on: bool, cx: &mut Context<Self>| {
+            let hanging = if let Act::Menu(menu) = act { self.menu(menu, theme, cx) } else { None };
+            self.big(icon, label, lines, Some(act), on, now, cx).children(hanging).into_any_element()
+        };
+        vec![
+            group(vec![b("pointer", "Select", &["Select"], Act::Menu("tableSelect"), false, cx)], true, theme),
+            group(vec![b("trash", "Delete", &["Delete"], Act::Menu("tableDelete"), false, cx)], false, theme),
+            group(
+                vec![
+                    b("rowAbove", "Insert Above", &["Insert", "Above"], Act::Change(Change::Above), false, cx),
+                    b("rowBelow", "Insert Below", &["Insert", "Below"], Act::Change(Change::Below), false, cx),
+                    b("colLeft", "Insert Left", &["Insert", "Left"], Act::Change(Change::Left), false, cx),
+                    b("colRight", "Insert Right", &["Insert", "Right"], Act::Change(Change::Right), false, cx),
+                ],
+                false,
+                theme,
+            ),
+            group(
+                vec![
+                    b("grid", "Hide Borders", &["Hide", "Borders"], Act::Change(Change::Borders), !lines, cx),
+                    b("headerRow", "Header Row", &["Header", "Row"], Act::Change(Change::Header), header, cx),
+                    b("pageColor", "Shading", &["Shading"], Act::Menu("tableShading"), false, cx),
+                    b("alignLeft", "Cell Alignment", &["Align"], Act::Menu("tableAlign"), false, cx),
+                ],
+                false,
+                theme,
+            ),
+            group(
+                vec![b("sortAZ", "Sort", &["Sort"], Act::Menu("tableSort"), false, cx), b("tableToText", "Convert to Text", &["Convert to", "Text"], Act::Change(Change::ToText), false, cx)],
+                false,
+                theme,
+            ),
         ]
     }
 
@@ -497,8 +544,7 @@ impl Shell {
     }
 
     pub fn title_bar(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        let editor = self.page.as_ref().and_then(|p| p.read(cx).active());
-        let (undo, redo) = editor.map_or((false, false), |e| (e.read(cx).can_undo(), e.read(cx).can_redo()));
+        let (undo, redo) = self.page.as_ref().map_or((false, false), |p| p.read(cx).can_undo(cx));
         let button = |id: &'static str, icon: &'static str, keys: &'static str, act: Option<Act>, cx: &mut Context<Self>| {
             let d = div().id(id).relative().size(px(28.)).flex().items_center().justify_center().rounded(px(6.)).child(icons::command(icon, 18., act.is_none(), theme.chrome, theme, cx));
             self.live(d, id, keys, act, theme, cx)
@@ -575,6 +621,7 @@ impl Shell {
                 .hover(move |s| s.bg(hover))
                 .child(id)
         };
+        let in_table = self.page.as_ref().is_some_and(|p| p.read(cx).table().is_some());
         let file = self.menu("file", theme, cx);
         let asked = self.menu("ask", theme, cx);
         let fold = div().id("fold").flex().items_center().justify_center().w(px(26.)).h(px(24.)).rounded(px(6.)).child(icons::glyph(if self.ribbon { "chevUp" } else { "chevDown" }, 16., theme.text2, theme, cx));
@@ -585,7 +632,7 @@ impl Shell {
             .h(px(30.))
             .px(px(4.))
             .child(tab("File", false).children(file).on_click(cx.listener(|this, _, _, cx| this.open_menu("file", cx))))
-            .children(TABS.iter().enumerate().map(|(i, name)| {
+            .children(TABS.iter().enumerate().filter(|(i, _)| *i != TABLE || in_table).map(|(i, name)| {
                 tab(name, i == self.tab).on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
                     this.ribbon = event.click_count() < 2 || !this.ribbon;
                     this.tab = i;
@@ -621,6 +668,7 @@ impl Shell {
             1 => self.insert(&now, cx),
             2 => self.draw(&now, cx),
             3 => self.view(&now, cx),
+            TABLE => self.table(&now, cx),
             _ => self.help(&now, cx),
         };
         let panel = (!groups.is_empty()).then(|| {
@@ -641,6 +689,9 @@ impl Shell {
             row("Copy Page as Text", "copy", Act::CopyPage).when(page).into(),
             row("Email Page", "mail", Act::Email).when(page).into(),
             row("Full Page View", "fullPage", Act::FullPage).keys("F11").into(),
+            row("Insert Table", "table", Act::Table(3, 3)).when(page).into(),
+            row("Insert Picture", "picture", Act::Files(false)).when(page).into(),
+            row("Attach File", "file", Act::Files(true)).when(page).into(),
             row("Page Color", "pageColor", Act::Menu("paper")).when(page).into(),
             row("Rule Lines", "ruleLines", Act::Menu("rules")).when(page).into(),
             row("Collapse the Ribbon", "chevUp", Act::Ribbon).into(),
@@ -697,6 +748,19 @@ impl Shell {
                 items
             }
             "theme" => themes().collect(),
+            "table" => vec![Item::Picker, Item::Line, row("Insert Table...", "table", None).into()],
+            "tableSelect" => [("Select Table", Select::Table), ("Select Column", Select::Column), ("Select Row", Select::Row), ("Select Cell", Select::Cell)].map(|(label, what)| row(label, "", Act::Select(what)).into()).into(),
+            "tableDelete" => [("Delete Table", Change::DeleteTable), ("Delete Columns", Change::DeleteColumns), ("Delete Rows", Change::DeleteRows)].map(|(label, what)| row(label, "", Act::Change(what)).into()).into(),
+            "tableShading" => {
+                let hues = colors::MARKERS.iter().chain(&SHADES).map(|c| (*c, Act::Change(Change::Shade(Some(c))))).collect();
+                vec![Item::Colors(hues), Item::Line, row("No Color", "", Act::Change(Change::Shade(None))).into()]
+            }
+            "tableAlign" => {
+                let now = self.page.as_ref().and_then(|p| p.read(cx).table()).map(|t| t.2);
+                let ways = [("left", "Align Left", "alignLeft", Align::Left), ("center", "Center", "alignCenter", Align::Center), ("right", "Align Right", "alignRight", Align::Right)];
+                ways.map(|(to, label, icon, is)| row(label, icon, Act::Change(Change::Align(to))).checked(now == Some(is)).into()).into()
+            }
+            "tableSort" => vec![row("Sort Ascending", "", Act::Change(Change::Sort(false))).into(), row("Sort Descending", "", Act::Change(Change::Sort(true))).into()],
             "fonts" => FONTS
                 .iter()
                 .map(|(label, family)| {

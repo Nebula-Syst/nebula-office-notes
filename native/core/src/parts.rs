@@ -4,42 +4,55 @@
 use serde_json::Value;
 use unicode_normalization::UnicodeNormalization;
 
+use crate::grid::Grid;
 use crate::notes::text;
 use crate::rich::{attr, decode, is_void, tokens, Rich, Token};
 
 pub enum Part {
     Text(Rich),
-    Picture { html: String, asset: String, width: f32 },
-    Table { html: String, rows: Vec<Vec<Cell>> },
+    Table(Grid),
     Other { html: String, text: String },
 }
 
-#[derive(Clone, Default)]
-pub struct Cell {
-    pub text: String,
-    pub bold: bool,
+impl Part {
+    pub fn html(&self) -> String {
+        match self {
+            Self::Text(rich) => rich.html(),
+            Self::Table(grid) => grid.html(),
+            Self::Other { html, .. } => html.clone(),
+        }
+    }
+}
+
+/// The pieces a tag or a run of text is written in, with each as written.
+pub(crate) fn pieces(html: &str) -> Vec<(Token<'_>, &str)> {
+    let mut at = 0;
+    tokens(html)
+        .into_iter()
+        .map(|token| {
+            let rest = &html[at..];
+            let used = match &token {
+                Token::Text(_) => rest.find('<').unwrap_or(rest.len()),
+                Token::Open(_, raw) => rest.find(raw).map_or(rest.len(), |i| i + raw.len()),
+                Token::Close(_) => rest.find("</").and_then(|i| Some(i + rest[i..].find('>')? + 1)).unwrap_or(rest.len()),
+            };
+            at += used;
+            (token, &rest[..used])
+        })
+        .collect()
 }
 
 /// The top-level elements of a note, each as written.
 fn top_level(html: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let (mut depth, mut start, mut at) = (0_usize, 0, 0);
-    for token in tokens(html) {
-        let rest = &html[at..];
-        let used = match token {
-            Token::Text(_) => rest.find('<').unwrap_or(rest.len()),
-            Token::Open(name, raw) => {
-                if !is_void(name) {
-                    depth += 1;
-                }
-                raw.len()
-            }
-            Token::Close(_) => {
-                depth = depth.saturating_sub(1);
-                rest.find('>').map_or(rest.len(), |i| i + 1)
-            }
-        };
-        at += used;
+    for (token, raw) in pieces(html) {
+        match token {
+            Token::Open(name, _) if !is_void(name) => depth += 1,
+            Token::Close(_) => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        at += raw.len();
         if depth == 0 {
             out.push(&html[start..at]);
             start = at;
@@ -77,43 +90,10 @@ fn part(html: &str) -> Part {
     if let Some(rich) = Rich::parse(html) {
         return Part::Text(rich);
     }
-    let other = || Part::Other { html: html.into(), text: plain(html) };
-    let images: Vec<_> = tokens(html).into_iter().filter_map(|t| if let Token::Open("img", raw) = t { Some(raw.to_owned()) } else { None }).collect();
-    if let ([image], "") = (&images[..], plain(html).as_str()) {
-        if let Some(asset) = attr(image, "data-asset").filter(|a| !a.ends_with(".sealed")) {
-            let width = css(image, "width").and_then(|w| w.trim_end_matches("px").parse().ok()).or_else(|| attr(image, "width")?.parse().ok());
-            return Part::Picture { html: html.into(), asset, width: width.unwrap_or(0.0) };
-        }
+    match Grid::parse(html) {
+        Some(grid) => Part::Table(grid),
+        None => Part::Other { html: html.into(), text: plain(html) },
     }
-    if html.starts_with("<table") && !html.contains("<img") && !html.contains("colspan") && !html.contains("rowspan") && !html[6..].contains("<table") {
-        let mut rows: Vec<Vec<Cell>> = Vec::new();
-        for token in tokens(html) {
-            match token {
-                Token::Open("tr", _) => rows.push(Vec::new()),
-                Token::Open(kind @ ("td" | "th"), _) => {
-                    if let Some(row) = rows.last_mut() {
-                        row.push(Cell { text: String::new(), bold: kind == "th" });
-                    }
-                }
-                Token::Text(t) => {
-                    if let Some(cell) = rows.last_mut().and_then(|r| r.last_mut()) {
-                        cell.text.push_str(&t);
-                    }
-                }
-                Token::Open(kind @ ("b" | "strong" | "p" | "div" | "br"), _) => {
-                    if let Some(cell) = rows.last_mut().and_then(|r| r.last_mut()) {
-                        cell.bold |= matches!(kind, "b" | "strong");
-                        if !matches!(kind, "b" | "strong") && !cell.text.is_empty() {
-                            cell.text.push('\n');
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        return Part::Table { html: html.into(), rows };
-    }
-    other()
 }
 
 pub fn parts(html: &str) -> Vec<Part> {
@@ -205,12 +185,9 @@ mod tests {
     fn splits_a_note_and_puts_it_back() {
         let html = "<p>a</p><p>b</p><table><tbody><tr><td>x</td><td>y</td></tr></tbody></table><p><img data-asset=\"a1.jpg\" style=\"width: 320px\"></p><ul><li>c</li></ul><pre>k</pre>";
         let parts = parts(html);
-        let kinds: Vec<_> = parts.iter().map(|p| match p { Part::Text(_) => 't', Part::Picture { .. } => 'p', Part::Table { .. } => 'g', Part::Other { .. } => 'o' }).collect();
-        assert_eq!(kinds, ['t', 'g', 'p', 't', 'o']);
-        let back: String = parts.iter().map(|p| match p {
-            Part::Text(rich) => rich.html(),
-            Part::Picture { html, .. } | Part::Table { html, .. } | Part::Other { html, .. } => html.clone(),
-        }).collect();
+        let kinds: Vec<_> = parts.iter().map(|p| match p { Part::Text(_) => 't', Part::Table(_) => 'g', Part::Other { .. } => 'o' }).collect();
+        assert_eq!(kinds, ['t', 'g', 't', 'o']);
+        let back: String = parts.iter().map(Part::html).collect();
         assert_eq!(back, html);
         assert_eq!(page_text(&json!({ "title": "t", "outlines": [{ "html": html }] })), "t\na\nb\nxy\n\nc\nk");
     }

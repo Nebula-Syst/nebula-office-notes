@@ -18,6 +18,8 @@ pub struct Look {
     pub size: f32,
     pub italic: bool,
     pub light: bool,
+    /// A heading of a table.
+    pub bold: bool,
     pub indent: f32,
     /// Height of a row, in letter sizes.
     pub row: f32,
@@ -31,7 +33,7 @@ pub struct Look {
 
 impl Look {
     pub fn of(para: &Para, size: f32) -> Self {
-        let mut look = Self { size, italic: false, light: false, indent: 0.0, row: 1.38, above: 0.0, below: 0.0, color: None, quote: false, align: Align::Left };
+        let mut look = Self { size, italic: false, light: false, bold: false, indent: 0.0, row: 1.38, above: 0.0, below: 0.0, color: None, quote: false, align: Align::Left };
         for block in &para.blocks {
             let tag = &block.tag;
             let heading = match name(tag) {
@@ -49,6 +51,7 @@ impl Look {
             }
             match name(tag) {
                 "ul" | "ol" => look.indent += size * 1.6,
+                "th" => look.bold = true,
                 "blockquote" => {
                     look.indent += 13.0;
                     (look.italic, look.quote, look.color) = (true, true, Some(["#595959", "#c4c4c4"]));

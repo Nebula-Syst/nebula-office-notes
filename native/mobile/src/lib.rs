@@ -183,6 +183,7 @@ impl State {
             marker: self.marker,
             letters: self.letters,
             now,
+            table: usize::try_from(ui.get_editing()).ok().and_then(|block| self.page.as_ref()?.table(block)),
             paper: self.page.as_ref().and_then(|p| p.value["color"].as_str()),
             screen: ui.get_screen(),
             open_section: self.notes.sections.get(self.section).is_some_and(|s| !s.locked && s.group.is_none()),
@@ -192,6 +193,11 @@ impl State {
     fn show_tools(&self) {
         let Some(ui) = self.ui().filter(|ui| ui.get_screen() == 2) else { return };
         let now = self.now();
+        let in_table = self.about(&ui, None).table.is_some();
+        ui.set_in_table(in_table);
+        if !in_table && ui.get_tab() == menu::TABLE {
+            ui.set_tab(1);
+        }
         let tools = menu::tools(ui.get_tab(), &self.about(&ui, now.as_ref()));
         if let Some(new) = update(&ui.get_tools(), tools) {
             ui.set_tools(new);
@@ -287,6 +293,9 @@ impl State {
     /// The paragraph to write in, with its caret.
     fn focus(&self, spot: Spot) {
         if let Some(ui) = self.ui() {
+            let (row, column) = self.page.as_ref().and_then(Page::cell).map_or((-1, -1), |c| (c.0 as i32, c.1 as i32));
+            ui.set_cell_row(row);
+            ui.set_cell_column(column);
             ui.set_caret(spot.caret as i32);
             ui.set_caret_from(spot.from as i32);
             ui.set_editing(spot.block as i32);
@@ -418,10 +427,27 @@ fn command(state: &Shared, id: &str) -> bool {
                 s.show_sections();
             }
         }
+        "table" => {
+            let block = usize::try_from(ui.get_editing()).ok();
+            let spot = block.and_then(|block| s.page.as_mut()?.change(block, value));
+            drop(s);
+            go_on(state, spot);
+        }
         "no-paper" => set_paper(s, state, Value::Null),
         _ => return false,
     }
     true
+}
+
+/// Goes on writing where a change left the caret.
+fn go_on(state: &Shared, spot: Option<Spot>) {
+    let Some(spot) = spot else { return };
+    let mut s = state.borrow_mut();
+    s.at = spot.from..spot.caret;
+    s.focus(spot);
+    s.show_tools();
+    drop(s);
+    edited(state);
 }
 
 fn set_paper(mut s: std::cell::RefMut<State>, state: &Shared, color: Value) {
@@ -665,6 +691,30 @@ pub fn run(root: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
         let (menu, i) = (state.menu.clone(), i as usize);
         state.show_menu("");
         match menu.as_str() {
+            "table" => {
+                let block = state.ui().and_then(|ui| usize::try_from(ui.get_editing()).ok());
+                let size = (i / menu::PICKER.1 + 1, i % menu::PICKER.1 + 1);
+                let spot = state.page.as_mut().and_then(|p| {
+                    let (block, byte) = match block {
+                        Some(block) => (block, to as usize),
+                        None => p.end().map(|s| (s.block, s.caret))?,
+                    };
+                    p.insert_table(block, byte, size)
+                });
+                if let Some(ui) = state.ui().filter(|_| spot.is_some()) {
+                    ui.set_in_table(true);
+                    ui.set_tab(menu::TABLE);
+                }
+                drop(state);
+                return go_on(&s, spot);
+            }
+            "tableShading" => {
+                let color = colors::MARKERS.iter().chain(&menu::SHADES).nth(i).copied().unwrap_or_default();
+                let block = state.ui().and_then(|ui| usize::try_from(ui.get_editing()).ok());
+                let spot = block.and_then(|block| state.page.as_mut()?.change(block, &format!("shade:{color}")));
+                drop(state);
+                return go_on(&s, spot);
+            }
             "paper" => return set_paper(state, &s, json!(colors::PAPERS[i].id)),
             "markers" => state.marker = colors::MARKERS[i],
             _ => state.letters = colors::LETTERS[i],
@@ -701,7 +751,17 @@ pub fn run(root: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     let s = state.clone();
     ui.on_edit(move |block, caret| {
         let mut s = s.borrow_mut();
-        let spot = s.page.as_mut().and_then(|p| if block < 0 { p.end() } else { Some(p.spot(block as usize, usize::try_from(caret).ok())) });
+        let spot = s.page.as_mut().and_then(|p| if block < 0 { p.end() } else { Some(p.edit(block as usize, usize::try_from(caret).ok())) });
+        if let Some(spot) = spot {
+            s.at = spot.caret..spot.caret;
+            s.focus(spot);
+            s.show_tools();
+        }
+    });
+    let s = state.clone();
+    ui.on_edit_cell(move |block, row, column| {
+        let mut s = s.borrow_mut();
+        let spot = s.page.as_mut().and_then(|p| p.enter(block as usize, (row as usize, column as usize)));
         if let Some(spot) = spot {
             s.at = spot.caret..spot.caret;
             s.focus(spot);

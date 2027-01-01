@@ -27,10 +27,21 @@ pub struct Para {
     filler: bool,
 }
 
+/// The character that stands for a picture or an attached file.
+pub const OBJECT: char = '\u{fffc}';
+
+/// What an [`OBJECT`] stands for.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Object {
+    /// Without a width, it is shown as wide as it is.
+    Picture { asset: String, width: Option<f32> },
+    File { asset: String, name: String, size: u64, kind: String },
+}
+
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Mark {
     pub tags: Vec<Tag>,
-    /// The character stands for this whole element (a note tag).
+    /// The character stands for this whole element (a note tag, a picture or a file).
     pub atom: Option<Tag>,
 }
 
@@ -143,7 +154,12 @@ pub fn is_void(name: &str) -> bool {
 }
 
 fn is_block(name: &str) -> bool {
-    matches!(name, "p" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "ul" | "ol" | "li" | "blockquote")
+    is_cell(name) || matches!(name, "p" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "ul" | "ol" | "li" | "blockquote")
+}
+
+/// The text of a table's cell, with the cell itself as its outer block.
+fn is_cell(name: &str) -> bool {
+    matches!(name, "td" | "th")
 }
 
 fn is_inline(name: &str) -> bool {
@@ -206,7 +222,7 @@ pub fn tag_icon(raw: &str) -> (&'static str, &'static str) {
 }
 
 /// A tag as written, with one of its styles set or taken out.
-fn with_css(tag: &str, property: &str, value: Option<&str>) -> Tag {
+pub(crate) fn with_css(tag: &str, property: &str, value: Option<&str>) -> Tag {
     let old = attr(tag, "style").unwrap_or_default();
     let mut all: Vec<String> = old.split(';').map(str::trim).filter(|d| !d.is_empty() && d.split(':').next().is_some_and(|k| k.trim() != property)).map(Into::into).collect();
     all.extend(value.map(|v| format!("{property}: {v}")));
@@ -250,6 +266,15 @@ impl Rich {
                 Token::Open("span", raw) if raw.contains("\"nt-tag\"") => {
                     rich.place(&blocks, &mut placed);
                     rich.append(tag_glyph(raw), &inline, Some(raw.into()));
+                    in_tag = true;
+                }
+                Token::Open("img", raw) if attr(raw, "data-asset").is_some() => {
+                    rich.place(&blocks, &mut placed);
+                    rich.append(OBJECT, &inline, Some(raw.into()));
+                }
+                Token::Open("span", raw) if raw.contains("\"nt-file\"") => {
+                    rich.place(&blocks, &mut placed);
+                    rich.append(OBJECT, &inline, Some(raw.into()));
                     in_tag = true;
                 }
                 Token::Open(name, raw) if is_block(name) => {
@@ -360,6 +385,8 @@ impl Rich {
                     let (now, next) = (&self.paras[line], &self.paras[line + 1]);
                     line += 1;
                     if now.blocks == next.blocks {
+                        let same = open.iter().zip(&mark.tags).take_while(|(a, b)| a == b).count();
+                        close(&mut open, same, &mut out);
                         out.push_str("<br>");
                         continue;
                     }
@@ -377,7 +404,12 @@ impl Rich {
                     open.push(tag.clone());
                 }
                 match &mark.atom {
-                    Some(raw) => out.push_str(&format!("{raw}</span>")),
+                    Some(raw) => {
+                        out.push_str(raw);
+                        if !is_void(name(raw)) {
+                            out.push_str("</span>");
+                        }
+                    }
                     None => encode(c, &mut out),
                 }
             }
@@ -473,7 +505,11 @@ impl Rich {
     }
 
     pub fn insert(&mut self, text: &str, at: usize) -> usize {
-        let text: String = text.chars().filter(|c| *c != '\r').collect();
+        let text: String = text.chars().filter(|c| !matches!(*c, '\r' | OBJECT)).collect();
+        self.put(&text, at)
+    }
+
+    fn put(&mut self, text: &str, at: usize) -> usize {
         let count = text.chars().count();
         if count == 0 {
             return 0;
@@ -482,10 +518,11 @@ impl Rich {
         let before = at.checked_sub(1).and_then(|i| self.mark_at(i)).or_else(|| self.mark_at(at));
         let tags = before.map(|m| m.tags.clone()).unwrap_or_default();
         let line = self.para_at(at);
-        for i in 0..text.matches('\n').count() {
+        let added = text.matches('\n').count();
+        for i in 0..added {
             let mut para = self.paras[line].clone();
-            para.filler = false;
-            if let Some(leaf) = para.blocks.last_mut() {
+            // Lines of a cell are parted by a `<br>`.
+            if let Some(leaf) = para.blocks.last_mut().filter(|b| !is_cell(name(&b.tag))) {
                 self.next_id += 1;
                 leaf.id = self.next_id;
                 // Enter after a heading goes on as plain text.
@@ -498,9 +535,87 @@ impl Rich {
         let run = self.split(at);
         self.runs.insert(run, (count, Rc::new(Mark { tags, atom: None })));
         let byte = self.bytes(at);
-        self.text.insert_str(byte, &text);
+        self.text.insert_str(byte, text);
         self.join();
+        // A browser gives an empty paragraph no height without its `<br>`.
+        for (para, text) in self.paras.iter_mut().zip(self.text.split('\n')).skip(line).take(added + 1) {
+            para.filler = text.is_empty();
+        }
         count
+    }
+
+    /// Puts an element in the text, such as a picture or a file.
+    pub fn insert_object(&mut self, raw: &str, at: usize) {
+        self.put(OBJECT.encode_utf8(&mut [0; 4]), at);
+        let run = self.split(at);
+        self.split(at + 1);
+        self.runs[run].1 = Rc::new(Mark { tags: Vec::new(), atom: Some(raw.into()) });
+    }
+
+    /// The picture or file at a character.
+    pub fn object_at(&self, at: usize) -> Option<Object> {
+        let raw = self.mark_at(at)?.atom.as_deref()?;
+        let asset = attr(raw, "data-asset")?;
+        if name(raw) == "img" {
+            let width = crate::parts::css(raw, "width").and_then(|w| w.trim_end_matches("px").parse().ok()).or_else(|| attr(raw, "width")?.parse().ok());
+            return Some(Object::Picture { asset, width });
+        }
+        let text = |key: &str| attr(raw, key).unwrap_or_default();
+        Some(Object::File { asset, name: text("data-name"), size: text("data-size").parse().unwrap_or(0), kind: text("data-type") })
+    }
+
+    /// Its pictures and files, and where each is.
+    pub fn objects(&self) -> Vec<(usize, Object)> {
+        if !self.text.contains(OBJECT) {
+            return Vec::new();
+        }
+        self.text.chars().enumerate().filter(|(_, c)| *c == OBJECT).filter_map(|(i, _)| Some((i, self.object_at(i)?))).collect()
+    }
+
+    /// Makes a picture this wide.
+    pub fn resize(&mut self, at: usize, width: f32) {
+        let Some(raw) = self.mark_at(at).and_then(|m| m.atom.clone()) else { return };
+        let run = self.split(at);
+        self.split(at + 1);
+        let mut mark = (*self.runs[run].1).clone();
+        let sized = with_css(&raw, "width", Some(&format!("{}px", width.round())));
+        mark.atom = Some(with_css(&sized, "height", Some("auto")));
+        self.runs[run].1 = Rc::new(mark);
+    }
+
+    /// The text before a character and after it, each a note of its own.
+    /// None where there is nothing.
+    pub fn parted(&self, at: usize) -> (Option<Self>, Option<Self>) {
+        let (mut before, mut after) = (self.clone(), self.clone());
+        before.remove(at..self.len());
+        after.paras.drain(..self.para_at(at));
+        after.cut(0..at);
+        // The caret at an edge of a paragraph leaves an empty one there.
+        let last = before.paras.len() - 1;
+        if last > 0 && before.text.ends_with('\n') {
+            before.cut(before.len() - 1..before.len());
+            before.paras.pop();
+        }
+        if after.paras.len() > 1 && after.text.starts_with('\n') {
+            after.cut(0..1);
+            after.paras.remove(0);
+        }
+        let some = |r: Self| (r.paras.len() > 1 || !r.text.is_empty()).then_some(r);
+        (some(before), some(after))
+    }
+
+    /// The cell this is the text of, as written.
+    pub fn cell(&self) -> Option<&str> {
+        self.paras[0].blocks.first().map(|b| &*b.tag).filter(|t| is_cell(name(t)))
+    }
+
+    /// Writes the cell another way.
+    pub(crate) fn set_cell(&mut self, tag: &str) {
+        for para in &mut self.paras {
+            if let Some(cell) = para.blocks.first_mut().filter(|b| is_cell(name(&b.tag))) {
+                cell.tag = tag.into();
+            }
+        }
     }
 
     /// Whether every character of a range is inside one of these tags.
@@ -542,8 +657,8 @@ impl Rich {
             self.next_id += 1;
             let block = Block { id: self.next_id, tag: format!("<{tag}>").into() };
             match para.blocks.last_mut() {
-                // A heading inside a list item, not in its place.
-                Some(leaf) if name(&leaf.tag) != "li" => *leaf = block,
+                // A heading inside a list item or a cell, not in its place.
+                Some(leaf) if name(&leaf.tag) != "li" && !is_cell(name(&leaf.tag)) => *leaf = block,
                 _ => para.blocks.push(block),
             }
         }
@@ -558,11 +673,10 @@ impl Rich {
         let list = Block { id: self.next_id, tag: format!("<{kind}>").into() };
         for para in &mut self.paras[lines] {
             self.next_id += 1;
-            para.blocks = if off {
-                vec![Block { id: self.next_id, tag: "<p>".into() }]
-            } else {
-                vec![list.clone(), Block { id: self.next_id, tag: "<li>".into() }]
-            };
+            let cell = para.blocks.first().filter(|b| is_cell(name(&b.tag))).cloned();
+            let list = (!off).then(|| list.clone());
+            let item = Block { id: self.next_id, tag: if off { "<p>" } else { "<li>" }.into() };
+            para.blocks = cell.into_iter().chain(list).chain([item]).collect();
         }
         self.split_lists();
     }
@@ -627,7 +741,7 @@ impl Rich {
         let done = if find_tag(id).is_some_and(|t| t.check) { " data-done=\"false\"" } else { "" };
         let raw = format!("<span class=\"nt-tag\" data-tag=\"{id}\"{done} contenteditable=\"false\">");
         let glyph = tag_glyph(&raw).to_string();
-        self.insert(&glyph, at);
+        self.put(&glyph, at);
         let run = self.split(at);
         self.split(at + 1);
         self.runs[run].1 = Rc::new(Mark { tags: Vec::new(), atom: Some(raw.into()) });
@@ -666,8 +780,9 @@ impl Rich {
         let lines = self.para_at(range.start)..self.para_at(range.end) + 1;
         for para in &mut self.paras[lines] {
             match para.blocks.last_mut() {
-                Some(leaf) => leaf.tag = with_css(&leaf.tag, property, value),
-                None => {
+                // A cell has no margin of its own.
+                Some(leaf) if property != "margin-left" || !is_cell(name(&leaf.tag)) => leaf.tag = with_css(&leaf.tag, property, value),
+                _ => {
                     self.next_id += 1;
                     para.blocks.push(Block { id: self.next_id, tag: with_css("<p>", property, value) });
                 }
@@ -697,7 +812,7 @@ impl Rich {
         self.join();
         let lines = self.para_at(range.start)..self.para_at(range.end) + 1;
         for para in &mut self.paras[lines] {
-            if let Some(leaf) = para.blocks.last_mut().filter(|b| name(&b.tag) != "li" && &*b.tag != "<p>") {
+            if let Some(leaf) = para.blocks.last_mut().filter(|b| name(&b.tag) != "li" && !is_cell(name(&b.tag)) && &*b.tag != "<p>") {
                 self.next_id += 1;
                 *leaf = Block { id: self.next_id, tag: "<p>".into() };
             }
@@ -822,6 +937,11 @@ mod tests {
             "<p><a href=\"https://x.y/?a=1&amp;b=2\" title=\"a > b\">x</a></p>".into(),
             "suelto".into(),
             "<div>a<div>b</div></div>".into(),
+            "<p>a<img data-asset=\"a.png\" alt=\"\" style=\"width: 40px\">b</p>".into(),
+            "<p><span class=\"nt-file\" data-asset=\"b.pdf\" data-name=\"B &amp; C.pdf\" data-size=\"12\" contenteditable=\"false\"></span></p>".into(),
+            "<td style=\"text-align: center\"><b>a</b><br>b</td>".into(),
+            "<th><p>a</p><ul><li>b</li></ul></th>".into(),
+            "<td><br></td>".into(),
         ] {
             assert_eq!(rich(&html).html(), html);
         }
@@ -829,9 +949,50 @@ mod tests {
 
     #[test]
     fn leaves_what_it_cannot_edit() {
-        for html in ["<table><tbody><tr><td>a</td></tr></tbody></table>", "<p><img data-asset=\"a.png\"></p>", "<pre>a\nb</pre>", "<p><span class=\"nt-math\" data-tex=\"x\"></span></p>"] {
+        for html in ["<table><tbody><tr><td>a</td></tr></tbody></table>", "<p><img src=\"https://x.y/a.png\"></p>", "<pre>a\nb</pre>", "<p><span class=\"nt-math\" data-tex=\"x\"></span></p>"] {
             assert!(Rich::parse(html).is_none(), "{html}");
         }
+    }
+
+    #[test]
+    fn pictures_and_files_are_letters() {
+        let mut r = rich("<p>ab</p>");
+        r.insert_object("<img data-asset=\"a.png\" alt=\"\">", 1);
+        assert_eq!(r.html(), "<p>a<img data-asset=\"a.png\" alt=\"\">b</p>");
+        r.resize(1, 99.6);
+        assert_eq!(r.objects(), [(1, Object::Picture { asset: "a.png".into(), width: Some(100.0) })]);
+        assert_eq!(r.insert("x\u{fffc}", 2), 1);
+        r.remove(1..2);
+        assert_eq!(r.html(), "<p>axb</p>");
+        r.insert_object("<span class=\"nt-file\" data-asset=\"b.pdf\" data-name=\"B &amp; C\" data-size=\"12\">", 3);
+        assert_eq!(r.object_at(3), Some(Object::File { asset: "b.pdf".into(), name: "B & C".into(), size: 12, kind: String::new() }));
+        assert!(r.tags_at(3).is_empty());
+    }
+
+    #[test]
+    fn parts_at_the_caret() {
+        let halves = |html: &str, at| {
+            let (a, b) = rich(html).parted(at);
+            [a, b].map(|r| r.map(|r| r.html()).unwrap_or_default())
+        };
+        assert_eq!(halves("<p>uno</p><h1>dos</h1>", 1), ["<p>u</p>", "<p>no</p><h1>dos</h1>"]);
+        assert_eq!(halves("<p>uno</p><h1>dos</h1>", 3), ["<p>uno</p>", "<h1>dos</h1>"]);
+        assert_eq!(halves("<p>uno</p><h1>dos</h1>", 4), ["<p>uno</p>", "<h1>dos</h1>"]);
+        assert_eq!(halves("<p></p>", 0), ["", ""]);
+    }
+
+    #[test]
+    fn a_cell_stays_around_its_text() {
+        let mut r = rich("<td><br></td>");
+        r.insert("a\nb", 0);
+        r.set_para_style(0..3, "text-align", Some("right"));
+        r.toggle_list(2..2, "ul");
+        r.indent(0..0, true);
+        r.set_block(0..0, "h1");
+        r.clear_format(0..0);
+        assert_eq!(r.html(), "<td style=\"text-align: right\"><p>a</p><ul><li>b</li></ul></td>");
+        r.toggle_list(2..2, "ul");
+        assert_eq!(r.cell(), Some("<td style=\"text-align: right\">"));
     }
 
     #[test]

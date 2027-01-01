@@ -111,7 +111,7 @@ pub fn now() -> String {
     format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z", rest / 3_600_000, rest / 60_000 % 60, rest / 1000 % 60, rest % 1000)
 }
 
-fn new_id(kind: char) -> String {
+pub(crate) fn new_id(kind: char) -> String {
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     format!("{kind}{nanos:x}")
 }

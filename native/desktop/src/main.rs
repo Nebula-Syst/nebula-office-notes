@@ -7,6 +7,7 @@ mod icons;
 mod menu;
 mod nav;
 mod page;
+mod pictures;
 mod ribbon;
 mod theme;
 
@@ -14,7 +15,7 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use gpui::{actions, div, point, prelude::*, px, size, App, Bounds, ClipboardItem, Context, Entity, FocusHandle, Focusable, KeyBinding, Task, TitlebarOptions, Window, WindowBounds, WindowOptions};
+use gpui::{actions, div, point, prelude::*, px, size, App, Bounds, ClipboardItem, Context, Entity, FocusHandle, Focusable, KeyBinding, PathPromptOptions, Task, TitlebarOptions, Window, WindowBounds, WindowOptions};
 use serde_json::{json, Value};
 
 use editor::Editor;
@@ -70,6 +71,8 @@ struct Shell {
     marker: &'static str,
     letters: &'static str,
     menu: Option<&'static str>,
+    /// Rows and columns under the mouse in the table picker.
+    picked: (usize, usize),
     /// The menu a click just closed.
     closed: Option<(&'static str, Instant)>,
     renaming: Option<(Named, Entity<Editor>)>,
@@ -145,6 +148,7 @@ impl Shell {
             marker: "#fff176",
             letters: "#c00000",
             menu: None,
+            picked: (0, 0),
             closed: None,
             renaming: None,
             ask,
@@ -215,6 +219,9 @@ impl Shell {
                     if matches!(event, page::Event::Edited) {
                         this.dirty = true;
                         this.save_later(SAVE_AFTER, cx);
+                    }
+                    if let page::Event::Failed(why) = event {
+                        this.error = Some(why.clone());
                     }
                     // The ribbon shows how the text at the caret looks.
                     cx.notify();
@@ -297,8 +304,28 @@ impl Shell {
             Act::Cut => on_text(&|e, cx| e.cut(cx), cx),
             Act::Copy => on_text(&|e, cx| e.copy(cx), cx),
             Act::Paste => on_text(&|e, cx| e.paste(cx), cx),
-            Act::Undo => on_text(&|e, cx| e.step_history(true, cx), cx),
-            Act::Redo => on_text(&|e, cx| e.step_history(false, cx), cx),
+            Act::Undo | Act::Redo => {
+                if let Some(page) = self.page.clone() {
+                    page.update(cx, |p, cx| p.step(matches!(act, Act::Undo), window, cx));
+                }
+            }
+            Act::Table(rows, columns) => {
+                if let Some(page) = self.page.clone() {
+                    page.update(cx, |p, cx| p.insert_table(rows, columns, window, cx));
+                    self.tab = ribbon::TABLE;
+                }
+            }
+            Act::Change(change) => {
+                if let Some(page) = self.page.clone() {
+                    page.update(cx, |p, cx| p.change(change, window, cx));
+                }
+            }
+            Act::Select(what) => {
+                if let Some(page) = self.page.clone() {
+                    page.update(cx, |p, cx| p.select(what, cx));
+                }
+            }
+            Act::Files(attach) => self.ask_files(attach, window, cx),
             Act::Date => on_text(&|e, cx| e.write(&notes_core::dates::short(&now()), cx), cx),
             Act::Time => on_text(&|e, cx| e.write(&notes_core::dates::time(&now()), cx), cx),
             Act::DateTime => on_text(&|e, cx| e.write(&format!("{} {}", notes_core::dates::short(&now()), notes_core::dates::time(&now())), cx), cx),
@@ -385,6 +412,22 @@ impl Shell {
             Act::Source => cx.open_url(env!("CARGO_PKG_REPOSITORY")),
         }
         cx.notify();
+    }
+
+    fn ask_files(&mut self, attach: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(page) = self.page.as_ref().map(Entity::downgrade) else { return };
+        let asked = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: true, prompt: Some("Insert".into()) });
+        cx.spawn_in(window, async move |this, cx| match asked.await {
+            Ok(Ok(Some(files))) => {
+                // The page may have been left meanwhile.
+                let _ = page.update_in(cx, |page, window, cx| page.import(files, attach, window, cx));
+            }
+            Ok(Err(err)) => {
+                let _ = this.update(cx, |this, _| this.error = Some(format!("Could not ask for files: {err}")));
+            }
+            _ => {}
+        })
+        .detach();
     }
 
     fn recent_pages(&self) -> Vec<Hit> {
@@ -485,6 +528,10 @@ impl Render for Shell {
         let theme = Theme::of(window);
         if let Some(page) = &self.page {
             page.update(cx, |page, cx| page.find_active(window, cx));
+        }
+        // The tab of tables is there only while one is being written.
+        if self.tab == ribbon::TABLE && self.page.as_ref().is_none_or(|p| p.read(cx).table().is_none()) {
+            self.tab = 0;
         }
         let paper = div().relative().flex_1().h_full().min_w_0().bg(theme.paper);
         let paper = match &self.page {

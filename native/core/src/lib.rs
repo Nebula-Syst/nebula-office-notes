@@ -1,8 +1,10 @@
 //! What every Nebula Office Notes shares, whatever draws it: notebooks on
 //! disk, formatted text and search.
 
+pub mod assets;
 pub mod colors;
 pub mod dates;
+pub mod grid;
 pub mod icons;
 mod icons_data;
 pub mod look;

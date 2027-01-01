@@ -7,6 +7,7 @@ publish = false
 
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "unstable-locales"] }
+image.workspace = true
 nebula-storage.workspace = true
 serde_json.workspace = true
 sys-locale = "0.3"

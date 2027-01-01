@@ -3,6 +3,7 @@
 use gpui::{deferred, anchored, div, point, prelude::*, px, AnyElement, Context, Hsla, MouseButton, SharedString};
 
 use crate::editor::{color, Format};
+use crate::page::{Change, Select};
 use crate::theme::Theme;
 use notes_core::notes::Sort;
 use crate::{icons, Shell};
@@ -44,9 +45,20 @@ pub enum Act {
     Sort(Sort),
     Menu(&'static str),
     Source,
+    /// Rows and columns.
+    Table(usize, usize),
+    Change(Change),
+    Select(Select),
+    /// Asks for pictures, or for files to attach.
+    Files(bool),
 }
 
+/// The biggest table the picker makes.
+const PICKER: (usize, usize) = (8, 10);
+
 pub enum Item {
+    /// Squares to choose the size of a table.
+    Picker,
     Line,
     Head(&'static str),
     Row(Row),
@@ -146,6 +158,7 @@ impl Shell {
     pub fn open_menu(&mut self, id: &'static str, cx: &mut Context<Self>) {
         let again = self.closed.take().is_some_and(|(closed, at)| closed == id && at.elapsed().as_millis() < 500);
         self.menu = (!again).then_some(id);
+        self.picked = (0, 0);
         cx.notify();
     }
 
@@ -154,6 +167,29 @@ impl Shell {
             Item::Line => div().h(px(1.)).flex_none().my(px(4.)).mx(px(8.)).bg(theme.line).into_any_element(),
             Item::Head(label) => {
                 div().flex_none().px(px(10.)).pt(px(6.)).pb(px(4.)).text_size(px(11.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(theme.text3).child(label).into_any_element()
+            }
+            Item::Picker => {
+                let (rows, columns) = self.picked;
+                let label = if rows == 0 { "Insert Table".into() } else { format!("{columns} x {rows} Table") };
+                let square = |r: usize, c: usize, cx: &mut Context<Self>| {
+                    let on = r <= rows && c <= columns;
+                    div()
+                        .id(("square", r * 100 + c))
+                        .size(px(18.))
+                        .rounded(px(2.))
+                        .border_1()
+                        .border_color(if on { theme.accent } else { theme.line_strong })
+                        .bg(if on { theme.accent_soft } else { theme.input })
+                        .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                            if this.picked != (r, c) {
+                                this.picked = (r, c);
+                                cx.notify();
+                            }
+                        }))
+                        .on_click(cx.listener(move |this, _, window, cx| this.pick(Act::Table(r, c), window, cx)))
+                };
+                let squares: Vec<_> = (1..=PICKER.0).map(|r| div().flex().gap(px(2.)).children((1..=PICKER.1).map(|c| square(r, c, cx)).collect::<Vec<_>>())).collect();
+                div().px(px(8.)).py(px(6.)).child(div().mb(px(6.)).text_size(px(12.)).text_color(theme.text2).child(label)).child(div().flex().flex_col().gap(px(2.)).children(squares)).into_any_element()
             }
             Item::Colors(colors) => div()
                 .flex()

@@ -4,14 +4,16 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::{
-    actions, fill, font, point, prelude::*, px, rgb, size, App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, ElementId, ElementInputHandler, Entity, EntityInputHandler,
-    Corners, EventEmitter, FocusHandle, Focusable, GlobalElementId, Hsla, InspectorElementId, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString,
+    actions, fill, font, outline, point, prelude::*, px, rgb, size, App, Bounds, ClipboardEntry, ClipboardItem, ContentMask, Context, CursorStyle, ElementId, ElementInputHandler, Entity, EntityInputHandler,
+    Corners, EventEmitter, FocusHandle, Focusable, GlobalElementId, Hsla, ImageFormat, InspectorElementId, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString,
     StrikethroughStyle, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
+use notes_core::assets;
 use notes_core::look::{bullets, hex, Align, Look, Style, BODY};
-use notes_core::rich::{name, tag_icon, Rich};
+use notes_core::rich::{name, tag_icon, Object, Rich, OBJECT};
+use crate::pictures::Pictures;
 use crate::theme::{Theme, FONT};
 
 actions!(
@@ -105,7 +107,33 @@ pub enum Event {
     /// In a single line.
     Enter,
     Escape,
+    /// A key that would take the caret out of the text.
+    Leave(Way),
+    /// There is nothing to undo here, or to redo.
+    History(bool),
+    /// Files to put at the caret.
+    Files(Vec<std::path::PathBuf>),
+    /// A picture of the clipboard, and its extension.
+    Picture(Vec<u8>, &'static str),
+    /// A file was clicked: its asset and its name.
+    Open(String, String),
 }
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Way {
+    Up,
+    Down,
+    Left,
+    Right,
+    /// Tab, in a table.
+    Next,
+    Before,
+}
+
+/// Height of the box of a file.
+const FILE: f32 = 34.0;
+/// The side of the square that resizes a picture.
+const HANDLE: f32 = 10.0;
 
 /// How the text at the caret looks, for the ribbon.
 pub struct State {
@@ -124,7 +152,8 @@ pub struct State {
     pub tags: Vec<String>,
 }
 
-/// A paragraph as drawn.
+/// A paragraph as drawn, or a part of one: pictures and files go in a row of
+/// their own.
 struct Line {
     shaped: Rc<WrappedLine>,
     start: usize,
@@ -137,6 +166,25 @@ struct Line {
     quote: bool,
     /// Note tags: the byte of each, its icon and its color.
     tags: Vec<(usize, &'static str, &'static str)>,
+    object: Option<(Object, gpui::Size<Pixels>)>,
+}
+
+impl Line {
+    fn size(&self) -> gpui::Size<Pixels> {
+        self.object.as_ref().map_or_else(|| self.shaped.size(self.height), |o| o.1)
+    }
+
+    fn end(&self) -> usize {
+        self.start + if self.object.is_some() { OBJECT.len_utf8() } else { self.shaped.len() }
+    }
+
+    /// Where a byte of it is drawn.
+    fn position(&self, at: usize) -> Option<Point<Pixels>> {
+        match &self.object {
+            Some((_, size)) => Some(point(if at > 0 { size.width } else { px(0.) }, px(0.))),
+            None => self.shaped.position_for_index(at, self.height),
+        }
+    }
 }
 
 pub struct Editor {
@@ -164,6 +212,19 @@ pub struct Editor {
     redo: Vec<(Rich, usize)>,
     /// Where typing would go on, to undo a run of letters at once.
     typing: Option<usize>,
+    /// Without them it has no place for pictures.
+    pictures: Option<Entity<Pictures>>,
+    /// A cell of a table, whose width the table decides.
+    cell: bool,
+    /// Its background, when it is a color of its own.
+    under: Option<Hsla>,
+    /// As wide as its text would be in one line. Cleared by every edit.
+    natural: Option<Pixels>,
+    /// The picture being made bigger or smaller, by its byte, and how far its
+    /// edge was from the mouse.
+    sizing: Option<(usize, Pixels)>,
+    /// The file the mouse went down on.
+    pressed: Option<usize>,
 }
 
 impl EventEmitter<Event> for Editor {}
@@ -208,7 +269,58 @@ impl Editor {
             undo: Vec::new(),
             redo: Vec::new(),
             typing: None,
+            pictures: None,
+            cell: false,
+            under: None,
+            natural: None,
+            sizing: None,
+            pressed: None,
         }
+    }
+
+    pub fn with(mut self, pictures: &Entity<Pictures>) -> Self {
+        self.pictures = Some(pictures.clone());
+        self
+    }
+
+    pub fn cell(mut self, under: Option<Hsla>) -> Self {
+        (self.cell, self.under) = (true, under);
+        self
+    }
+
+    /// How wide its text would be in one line, which is never over `most`.
+    pub fn natural(&mut self, most: Pixels, window: &mut Window, theme: &Theme, cx: &mut Context<Self>) -> Pixels {
+        if let Some(known) = self.natural {
+            return known;
+        }
+        let width = std::mem::replace(&mut self.width, most);
+        let lines = self.lay_out(window, theme, cx);
+        self.width = width;
+        // Aligned text was moved right by what it had to spare.
+        let wide = lines.iter().map(|(spare, l)| l.indent - *spare + l.size().width + px(2.)).fold(px(0.), Pixels::max).ceil();
+        self.natural = Some(wide);
+        wide
+    }
+
+    pub fn set_width(&mut self, width: Pixels) {
+        self.width = width;
+    }
+
+    /// What was selected no longer is.
+    pub fn let_go(&mut self, cx: &mut Context<Self>) {
+        if self.anchor != self.caret {
+            self.anchor = self.caret;
+            cx.notify();
+        }
+    }
+
+    pub fn caret(&self) -> usize {
+        self.rich.chars(self.caret)
+    }
+
+    /// Goes to a character, or to the end.
+    pub fn set_caret(&mut self, at: Option<usize>, cx: &mut Context<Self>) {
+        self.go(at.map_or(self.rich.text.len(), |at| self.rich.bytes(at)), false, cx);
     }
 
     /// A single line, such as a title. Enter does nothing in it.
@@ -288,12 +400,13 @@ impl Editor {
 
     fn changed(&mut self, cx: &mut Context<Self>) {
         self.shaped_for = None;
+        self.natural = None;
         cx.emit(Event::Changed);
         cx.notify();
     }
 
     pub fn replace(&mut self, range: Range<usize>, text: &str, cx: &mut Context<Self>) {
-        let text = if self.hint.is_some() { text.replace(['\r', '\n'], " ") } else { text.replace('\r', "") };
+        let text = if self.hint.is_some() { text.replace(['\r', '\n'], " ") } else { text.replace(['\r', OBJECT], "") };
         if range.is_empty() && text.is_empty() {
             return;
         }
@@ -317,6 +430,44 @@ impl Editor {
         self.anchor = self.caret;
         self.typing = (!text.is_empty()).then_some(self.caret);
         self.changed(cx);
+    }
+
+    /// Puts pictures and files at the caret, in place of what is selected.
+    pub fn insert_objects(&mut self, objects: &[String], cx: &mut Context<Self>) {
+        if self.hint.is_some() || objects.is_empty() {
+            return;
+        }
+        self.remember();
+        self.typing = None;
+        let chars = self.chars(&self.selection());
+        let at = chars.start;
+        if !chars.is_empty() {
+            self.rich.remove(chars);
+        }
+        for (i, raw) in objects.iter().enumerate() {
+            self.rich.insert_object(raw, at + i);
+        }
+        self.caret = self.rich.bytes(at + objects.len());
+        self.anchor = self.caret;
+        self.changed(cx);
+    }
+
+    /// Formats all of it, whatever is selected.
+    pub fn format_all(&mut self, format: Format, cx: &mut Context<Self>) {
+        let (anchor, caret) = (self.anchor, self.caret);
+        self.select_all();
+        if self.caret > 0 || !matches!(format, Format::Inline(_) | Format::Style(..)) {
+            self.format(format, cx);
+        }
+        let end = self.rich.text.len();
+        let back = |mut at: usize| {
+            at = at.min(end);
+            while !self.rich.text.is_char_boundary(at) {
+                at -= 1;
+            }
+            at
+        };
+        (self.anchor, self.caret) = (back(anchor), back(caret));
     }
 
     fn apply(&mut self, format: &Format, chars: Range<usize>) {
@@ -395,7 +546,10 @@ impl Editor {
 
     pub fn step_history(&mut self, back: bool, cx: &mut Context<Self>) {
         let (from, to) = if back { (&mut self.undo, &mut self.redo) } else { (&mut self.redo, &mut self.undo) };
-        let Some((rich, caret)) = from.pop() else { return };
+        let Some((rich, caret)) = from.pop() else {
+            cx.emit(Event::History(back));
+            return;
+        };
         to.push((std::mem::replace(&mut self.rich, rich), self.caret));
         self.caret = caret.min(self.rich.text.len());
         while !self.rich.text.is_char_boundary(self.caret) {
@@ -427,12 +581,15 @@ impl Editor {
     /// Where a byte is drawn, from the top left of the box.
     fn place(&self, at: usize) -> Option<(Point<Pixels>, Pixels)> {
         let line = self.lines.iter().rev().find(|l| l.start <= at)?;
-        let inside = line.shaped.position_for_index(at - line.start, line.height)?;
+        let inside = line.position(at - line.start)?;
         Some((point(line.indent + inside.x, line.top + inside.y), line.height))
     }
 
     fn at_point(&self, to: Point<Pixels>) -> usize {
         let Some(line) = self.lines.iter().rev().find(|l| l.top <= to.y).or(self.lines.first()) else { return 0 };
+        if let Some((_, size)) = &line.object {
+            return if to.x < line.indent + size.width / 2. { line.start } else { line.end() };
+        }
         let rows = line.shaped.wrap_boundaries().len() as f32;
         let y = (to.y - line.top).max(px(0.)).min(line.height * (rows + 0.5));
         let (Ok(i) | Err(i)) = line.shaped.closest_index_for_position(point(to.x - line.indent, y), line.height);
@@ -441,10 +598,16 @@ impl Editor {
 
     fn vertical(&mut self, down: bool, select: bool, cx: &mut Context<Self>) {
         let Some((at, height)) = self.place(self.caret) else { return };
-        let y = if down { at.y + height * 1.5 } else { at.y - height * 0.5 };
+        let y = if down { at.y + height + px(10.) } else { at.y - px(10.) };
         let to = if y < px(0.) {
+            if !select {
+                cx.emit(Event::Leave(Way::Up));
+            }
             0
-        } else if self.lines.last().is_some_and(|l| y > l.top + l.shaped.size(l.height).height) {
+        } else if self.lines.last().is_some_and(|l| y > l.top + l.size().height) {
+            if !select {
+                cx.emit(Event::Leave(Way::Down));
+            }
             self.rich.text.len()
         } else {
             self.at_point(point(at.x, y))
@@ -471,6 +634,9 @@ impl Editor {
         cx.stop_propagation();
         window.focus(&self.focus, cx);
         let local = event.position - self.at.origin;
+        if self.take_object(local, cx) {
+            return;
+        }
         let to = self.at_point(local);
         // A to-do box is ticked with one click on it.
         for at in [to, self.before(to)] {
@@ -498,14 +664,51 @@ impl Editor {
         self.go(to, event.modifiers.shift, cx);
     }
 
+    /// A click on a picture selects it, or takes its corner. One on a file
+    /// may open it.
+    fn take_object(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) -> bool {
+        let inside = |l: &&Line| l.object.as_ref().is_some_and(|(_, size)| Bounds::new(point(l.indent, l.top), *size).contains(&at));
+        let Some(line) = self.lines.iter().find(inside) else { return false };
+        let (start, end, edge) = (line.start, line.end(), line.indent + line.size().width);
+        let corner = at.x > edge - px(HANDLE) && at.y > line.top + line.size().height - px(HANDLE);
+        let taken = self.selection() == (start..end);
+        if matches!(line.object, Some((Object::File { .. }, _))) {
+            self.pressed = Some(start);
+        } else if corner && taken {
+            self.remember();
+            self.sizing = Some((start, edge - at.x));
+        }
+        self.go(start, false, cx);
+        self.go(end, true, cx);
+        true
+    }
+
     fn mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some((at, off)) = self.sizing {
+            let indent = self.lines.iter().find(|l| l.start == at).map_or(px(0.), |l| l.indent);
+            let wide = (event.position.x - self.at.origin.x - indent + off).min(self.width - indent).max(px(24.));
+            self.rich.resize(self.rich.chars(at), wide.into());
+            (self.shaped_for, self.natural) = (None, None);
+            cx.notify();
+        }
         if self.dragging {
             self.go(self.at_point(event.position - self.at.origin), true, cx);
         }
     }
 
-    fn mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+    fn mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.dragging = false;
+        if self.sizing.take().is_some() {
+            self.changed(cx);
+        }
+        let Some(start) = self.pressed.take() else { return };
+        let at = event.position - self.at.origin;
+        let Some(line) = self.lines.iter().find(|l| l.start == start) else { return };
+        if let Some((Object::File { asset, name, .. }, size)) = &line.object {
+            if Bounds::new(point(line.indent, line.top), *size).contains(&at) {
+                cx.emit(Event::Open(asset.clone(), name.clone()));
+            }
+        }
     }
 
     pub fn cut(&mut self, cx: &mut Context<Self>) {
@@ -514,8 +717,27 @@ impl Editor {
     }
 
     pub fn paste(&mut self, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
-            self.write(&text, cx);
+        let Some(clip) = cx.read_from_clipboard() else { return };
+        let files = clip.entries().iter().find_map(|e| if let ClipboardEntry::ExternalPaths(paths) = e { Some(paths.paths().to_vec()) } else { None });
+        if let Some(files) = files.filter(|f| !f.is_empty() && self.pictures.is_some()) {
+            return cx.emit(Event::Files(files));
+        }
+        if let Some(text) = clip.text().filter(|t| !t.is_empty()) {
+            return self.write(&text, cx);
+        }
+        for entry in clip.into_entries() {
+            if let ClipboardEntry::Image(image) = entry {
+                let ext = match image.format {
+                    ImageFormat::Jpeg => "jpg",
+                    ImageFormat::Webp => "webp",
+                    ImageFormat::Gif => "gif",
+                    ImageFormat::Bmp => "bmp",
+                    ImageFormat::Svg => "svg",
+                    ImageFormat::Tiff => "tiff",
+                    _ => "png",
+                };
+                return cx.emit(Event::Picture(image.bytes, ext));
+            }
         }
     }
 
@@ -526,27 +748,66 @@ impl Editor {
 
     pub fn copy(&mut self, cx: &mut Context<Self>) {
         let range = self.selection();
-        if !range.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(self.rich.text[range].to_owned()));
+        if range.is_empty() {
+            return;
         }
+        // A picture on its own goes as a picture.
+        if let (Some(Object::Picture { asset, .. }), true) = (self.rich.object_at(self.rich.chars(range.start)), range.len() == OBJECT.len_utf8()) {
+            let format = match asset.rsplit('.').next() {
+                Some("png") => Some(ImageFormat::Png),
+                Some("jpg" | "jpeg") => Some(ImageFormat::Jpeg),
+                Some("webp") => Some(ImageFormat::Webp),
+                Some("gif") => Some(ImageFormat::Gif),
+                _ => None,
+            };
+            let bytes = self.pictures.as_ref().and_then(|p| std::fs::read(assets::path(&p.read(cx).root, &asset)?).ok());
+            if let (Some(format), Some(bytes)) = (format, bytes) {
+                cx.write_to_clipboard(ClipboardItem::new_image(&gpui::Image::from_bytes(format, bytes)));
+            }
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(self.rich.text[range].replace(OBJECT, "")));
     }
 
     /// Lays the text out, unless it already is. Returns its size.
-    fn shape(&mut self, window: &mut Window, theme: &Theme) -> gpui::Size<Pixels> {
+    fn shape(&mut self, window: &mut Window, theme: &Theme, cx: &mut Context<Self>) -> gpui::Size<Pixels> {
         if self.shaped_for != Some((self.width, theme.dark)) {
             self.shaped_for = Some((self.width, theme.dark));
-            self.lines = self.lay_out(window, theme);
+            self.lines = self.lay_out(window, theme, cx).into_iter().map(|(_, line)| line).collect();
         }
-        let height = self.lines.last().map_or(px(0.), |l| l.top + l.shaped.size(l.height).height);
+        let height = self.lines.last().map_or(px(0.), |l| l.top + l.size().height);
         let width = match self.fits {
             // Room for the caret after the last letter.
-            Some(least) => self.lines.iter().map(|l| l.indent + l.shaped.size(l.height).width + px(2.)).fold(least, Pixels::max).min(self.width),
+            Some(least) => self.lines.iter().map(|l| l.indent + l.size().width + px(2.)).fold(least, Pixels::max).min(self.width),
             None => self.width,
         };
         size(width, height)
     }
 
-    fn lay_out(&self, window: &mut Window, theme: &Theme) -> Vec<Line> {
+    /// How big a picture or a file is drawn.
+    fn room(&self, object: &Object, most: Pixels, window: &mut Window, cx: &mut App) -> gpui::Size<Pixels> {
+        match object {
+            Object::Picture { asset, width } => {
+                let full = self.pictures.as_ref().and_then(|p| p.update(cx, |p, _| p.size(asset)));
+                // One that isn't there keeps a place.
+                let (w, h) = full.unwrap_or((120., 80.));
+                let wide = px(width.unwrap_or(w)).min(most).max(px(1.));
+                size(wide, wide * (h / w))
+            }
+            Object::File { name, size: bytes, .. } => {
+                let text = window.text_system();
+                let mut run = plain(name.len(), gpui::black());
+                run.font.weight = gpui::FontWeight::SEMIBOLD;
+                let name = text.shape_line(name.replace('\n', " ").into(), px(BODY), &[run], None).width();
+                let label = assets::size(*bytes);
+                let bytes = text.shape_line(label.clone().into(), px(12.), &[plain(label.len(), gpui::black())], None).width();
+                size((name + bytes + px(58.)).ceil().min(px(320.)).min(most), px(FILE))
+            }
+        }
+    }
+
+    /// Its lines, each with how far its alignment moved it.
+    fn lay_out(&self, window: &mut Window, theme: &Theme, cx: &mut App) -> Vec<(Pixels, Line)> {
         let mut out = Vec::with_capacity(self.rich.paras.len());
         let mut runs = self.rich.runs.iter().map(|(n, mark)| (*n, &**mark));
         let mut run = runs.next();
@@ -554,8 +815,13 @@ impl Editor {
         let bullets = bullets(&self.rich.paras);
         for ((para, text), bullet) in self.rich.paras.iter().zip(self.rich.text.split('\n')).zip(bullets) {
             let mut look = Look::of(para, self.size);
-            let ink = look.color.and_then(|c| color(c[usize::from(theme.dark)])).unwrap_or(theme.note);
-            let base = Base { color: ink, italic: look.italic, light: look.light || self.light };
+            // Light letters do not show on a light cell.
+            let note = if theme.dark && self.under.is_some_and(|c| c.l > 0.5) { rgb(0x1b1b1b).into() } else { theme.note };
+            let ink = look.color.and_then(|c| color(c[usize::from(theme.dark)])).unwrap_or(note);
+            let base = Base { color: ink, italic: look.italic, light: look.light || self.light, bold: look.bold };
+            let mut bullet: Option<SharedString> = bullet.map(Into::into);
+            // Byte of the paragraph where the line being made starts.
+            let (mut from, mut above) = (0, px(look.above));
             let mut styles: Vec<TextRun> = Vec::new();
             let mut shown = String::with_capacity(text.len());
             let mut tags = Vec::new();
@@ -569,6 +835,36 @@ impl Editor {
                     let size = style.size.unwrap_or(look.size);
                     largest = Some(largest.map_or(size, |l| l.max(size)));
                     styles.push(styled(bytes, &base, &style, theme));
+                    let at = text.len() - rest.len();
+                    if let Some(object) = mark.atom.as_ref().and_then(|_| self.rich.object_at(self.rich.chars(start + at))) {
+                        styles.pop();
+                        let indent = px(look.indent);
+                        let line = |shaped, height, from, tags, bullet| Line { shaped: Rc::new(shaped), start: start + from, top: px(0.), height, indent, bullet, size: look.size, color: ink, quote: look.quote, tags, object: None };
+                        if !shown.is_empty() {
+                            let height = px(largest.unwrap_or(look.size) * look.row);
+                            let shaped = window.text_system().shape_text(std::mem::take(&mut shown).into(), px(largest.unwrap_or(look.size)), &styles, Some(self.width - indent), None);
+                            let mut line = line(shaped.ok().and_then(|mut l| l.pop()).unwrap_or_default(), height, from, std::mem::take(&mut tags), bullet.take());
+                            line.top = top + std::mem::take(&mut above);
+                            top = line.top + line.size().height;
+                            out.push((look.align, line));
+                        }
+                        styles.clear();
+                        largest = None;
+                        let room = self.room(&object, self.width - indent - px(2.), window, cx);
+                        let gap = if matches!(object, Object::File { .. }) { px(2.) } else { px(0.) };
+                        let mut line = line(WrappedLine::default(), room.height, at, Vec::new(), bullet.take());
+                        line.object = Some((object, room));
+                        line.top = top + std::mem::take(&mut above) + gap;
+                        top = line.top + room.height + gap;
+                        out.push((look.align, line));
+                        from = at + bytes;
+                        rest = &rest[bytes..];
+                        *left -= used;
+                        if *left == 0 {
+                            run = runs.next();
+                        }
+                        continue;
+                    }
                     match &mark.atom {
                         Some(raw) => {
                             let (icon, color) = tag_icon(raw);
@@ -591,30 +887,37 @@ impl Editor {
                 }
                 run = runs.next();
             }
+            if from > 0 && from == text.len() {
+                // It ends in a picture.
+                start += text.len() + 1;
+                top += px(look.below);
+                continue;
+            }
             look.size = largest.unwrap_or(look.size);
             let indent = px(look.indent + if tags.is_empty() { 0.0 } else { 4.0 });
             let height = px(look.size * look.row);
             let shaped = window.text_system().shape_text(shown.into(), px(look.size), &styles, Some(self.width - indent), None);
             let shaped = shaped.ok().and_then(|mut lines| lines.pop()).unwrap_or_default();
             let tall = shaped.size(height).height;
-            top += px(look.above);
-            out.push((look.align, Line { shaped: Rc::new(shaped), start, top, height, indent, bullet: bullet.map(Into::into), size: look.size, color: ink, quote: look.quote, tags }));
+            top += above;
+            out.push((look.align, Line { shaped: Rc::new(shaped), start: start + from, top, height, indent, bullet, size: look.size, color: ink, quote: look.quote, tags, object: None }));
             start += text.len() + 1;
             top += tall + px(look.below);
         }
         let wide = match self.fits {
-            Some(least) => out.iter().map(|(_, l)| l.indent + l.shaped.size(l.height).width).fold(least, Pixels::max),
+            Some(least) => out.iter().map(|(_, l)| l.indent + l.size().width).fold(least, Pixels::max),
             None => self.width,
         };
         out.into_iter()
             .map(|(align, mut line)| {
-                let spare = (wide - line.indent - line.shaped.size(line.height).width).max(px(0.));
-                line.indent += match align {
+                let spare = (wide - line.indent - line.size().width).max(px(0.));
+                let moved = match align {
                     Align::Left => px(0.),
                     Align::Center => spare / 2.,
                     Align::Right => spare,
                 };
-                line
+                line.indent += moved;
+                (moved, line)
             })
             .collect()
     }
@@ -644,6 +947,7 @@ struct Base {
     color: Hsla,
     italic: bool,
     light: bool,
+    bold: bool,
 }
 
 fn styled(len: usize, base: &Base, style: &Style, theme: &Theme) -> TextRun {
@@ -669,6 +973,9 @@ fn styled(len: usize, base: &Base, style: &Style, theme: &Theme) -> TextRun {
     }
     if base.light {
         run.font.weight = gpui::FontWeight::LIGHT;
+    }
+    if base.bold {
+        run.font.weight = gpui::FontWeight::SEMIBOLD;
     }
     if style.bold {
         run.font = run.font.bold();
@@ -747,13 +1054,18 @@ impl Render for Editor {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up))
-            .on_mouse_move(cx.listener(Self::mouse_move))
             .on_action(cx.listener(|this, _: &Left, _, cx| {
                 let range = this.selection();
+                if range.end == 0 {
+                    cx.emit(Event::Leave(Way::Left));
+                }
                 this.go(if range.is_empty() { this.before(this.caret) } else { range.start }, false, cx);
             }))
             .on_action(cx.listener(|this, _: &Right, _, cx| {
                 let range = this.selection();
+                if range.start == this.rich.text.len() {
+                    cx.emit(Event::Leave(Way::Right));
+                }
                 this.go(if range.is_empty() { this.after(this.caret) } else { range.end }, false, cx);
             }))
             .on_action(cx.listener(|this, _: &SelectLeft, _, cx| this.go(this.before(this.caret), true, cx)))
@@ -790,8 +1102,8 @@ impl Render for Editor {
             .on_action(cx.listener(|this, _: &Copy, _, cx| this.copy(cx)))
             .on_action(cx.listener(|this, _: &Cut, _, cx| this.cut(cx)))
             .on_action(cx.listener(|this, _: &Paste, _, cx| this.paste(cx)))
-            .on_action(cx.listener(|this, _: &Deeper, _, cx| this.format(Format::Indent(true), cx)))
-            .on_action(cx.listener(|this, _: &Shallower, _, cx| this.format(Format::Indent(false), cx)))
+            .on_action(cx.listener(|this, _: &Deeper, _, cx| if this.cell { cx.emit(Event::Leave(Way::Next)) } else { this.format(Format::Indent(true), cx) }))
+            .on_action(cx.listener(|this, _: &Shallower, _, cx| if this.cell { cx.emit(Event::Leave(Way::Before)) } else { this.format(Format::Indent(false), cx) }))
             .on_action(cx.listener(|_, _: &Escape, _, cx| cx.emit(Event::Escape)))
             .on_action(cx.listener(|this, _: &Undo, _, cx| this.step_history(true, cx)))
             .on_action(cx.listener(|this, _: &Redo, _, cx| this.step_history(false, cx)))
@@ -821,7 +1133,7 @@ impl Element for Text {
 
     fn request_layout(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, window: &mut Window, cx: &mut App) -> (LayoutId, ()) {
         let theme = Theme::of(window);
-        let room = self.editor.update(cx, |e, _| e.shape(window, &theme));
+        let room = self.editor.update(cx, |e, cx| e.shape(window, &theme, cx));
         let mut style = gpui::Style::default();
         style.size.width = room.width.into();
         style.size.height = room.height.into();
@@ -837,20 +1149,43 @@ impl Element for Text {
         window.handle_input(&focus, ElementInputHandler::new(bounds, self.editor.clone()), cx);
         let theme = Theme::of(window);
         let view = window.content_mask().bounds;
+        let held = self.editor.read(cx);
+        if held.dragging || held.sizing.is_some() {
+            // The mouse may go out of the box while it is held.
+            let editor = self.editor.clone();
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                if phase.bubble() {
+                    editor.update(cx, |e, cx| e.mouse_move(event, window, cx));
+                }
+            });
+        }
         let editor = self.editor.read(cx);
+        let store = editor.pictures.clone();
+        let (mut wanted, mut objects) = (Vec::new(), Vec::new());
         let selected = editor.selection();
         let mut quads = Vec::new();
         let mut texts = Vec::new();
         let mut pictures = Vec::new();
         for line in &editor.lines {
             let origin = bounds.origin + point(line.indent, line.top);
-            let tall = line.shaped.size(line.height).height;
+            let tall = line.size().height;
+            if let Some((Object::Picture { asset, .. }, room)) = &line.object {
+                // Those of the next screen are read before they are seen.
+                if origin.y + tall > view.top() - view.size.height && origin.y < view.bottom() + view.size.height {
+                    wanted.push((asset.clone(), room.width));
+                }
+            }
             // Long notes: only the paragraphs in view are drawn.
             if origin.y + tall < view.top() || origin.y > view.bottom() {
                 continue;
             }
-            let end = line.start + line.shaped.len();
-            if !selected.is_empty() && selected.start <= end && selected.end > line.start {
+            let end = line.end();
+            if let Some((object, room)) = &line.object {
+                let on = (selected.start <= line.start && selected.end >= end, selected == (line.start..end));
+                let shown = if let (Object::Picture { asset, .. }, Some(store)) = (object, &store) { store.read(cx).shown(asset) } else { None };
+                objects.push((Bounds::new(origin, *room), object.clone(), shown, on));
+            }
+            if line.object.is_none() && !selected.is_empty() && selected.start <= end && selected.end > line.start {
                 let (from, to) = (selected.start.max(line.start), selected.end.min(end));
                 if let (Some((a, h)), Some((b, _))) = (editor.place(from), editor.place(to)) {
                     let mut y = a.y;
@@ -873,11 +1208,13 @@ impl Element for Text {
                 Some((Bounds::new(bounds.origin + point(at.x - px(6.), y), size(px(16.), px(16.))), picture))
             });
             pictures.extend(tags);
-            texts.push((line.shaped.clone(), origin, line.height, line.bullet.clone().map(|b| (b, line.size, line.color))));
+            let object = line.object.is_some();
+            texts.push((line.shaped.clone(), origin, line.height, line.bullet.clone().map(|b| (b, line.size, line.color, object))));
         }
         let hint = editor.hint.clone().filter(|_| editor.rich.text.is_empty());
         let caret = (focus.is_focused(window) && selected.is_empty()).then(|| editor.place(editor.caret)).flatten();
         let (text_size, light) = (px(editor.size), editor.light);
+        let ink = if theme.dark && editor.under.is_some_and(|c| c.l > 0.5) { rgb(0x1b1b1b).into() } else { theme.note };
         window.with_content_mask(Some(ContentMask { bounds: bounds.dilate(px(40.)) }), |window| {
             for quad in quads {
                 window.paint_quad(quad);
@@ -886,10 +1223,31 @@ impl Element for Text {
                 // A line that fails to draw leaves a gap; the text is safe.
                 let _ = line.paint_background(origin, height, TextAlign::Left, None, window, cx);
                 let _ = line.paint(origin, height, TextAlign::Left, None, window, cx);
-                if let Some((bullet, size, color)) = bullet {
+                if let Some((bullet, size, color, object)) = bullet {
+                    // The mark of an item that starts with a picture is at its top.
+                    let height = if object { px(size * 1.38) } else { height };
                     let run = plain(bullet.len(), color);
                     let mark = window.text_system().shape_line(bullet, px(size), &[run], None);
                     let _ = mark.paint(origin - point(mark.width() + px(8.), px(0.)), height, TextAlign::Left, None, window, cx);
+                }
+            }
+            for (at, object, picture, (covered, alone)) in objects {
+                match object {
+                    Object::Picture { .. } => {
+                        match picture {
+                            Some(picture) => drop(window.paint_image(at, at, Corners::default(), picture, 0, false)),
+                            None => window.paint_quad(fill(at, theme.hover)),
+                        }
+                        if covered {
+                            window.paint_quad(outline(at.dilate(px(2.)), theme.focus, gpui::BorderStyle::Solid).border_widths(px(2.)));
+                        }
+                        if alone {
+                            let side = px(HANDLE);
+                            let corner = Bounds::new(at.bottom_right() - point(side / 2., side / 2.), size(side, side));
+                            window.paint_quad(fill(corner, theme.paper).border_widths(px(1.)).border_color(theme.focus));
+                        }
+                    }
+                    Object::File { name, size: bytes, kind, .. } => paint_file(at, &name, bytes, &kind, covered, &theme, window, cx),
                 }
             }
             for (at, picture) in pictures {
@@ -904,10 +1262,42 @@ impl Element for Text {
                 let _ = line.paint(bounds.origin, bounds.size.height, TextAlign::Left, None, window, cx);
             }
             if let Some((at, height)) = caret {
-                window.paint_quad(fill(Bounds::new(bounds.origin + at, size(px(1.), height)), theme.note));
+                window.paint_quad(fill(Bounds::new(bounds.origin + at, size(px(1.), height)), ink));
             }
         });
+        if let Some(store) = store.filter(|_| !wanted.is_empty()) {
+            let scale = window.scale_factor();
+            store.update(cx, |store, cx| wanted.iter().for_each(|(asset, width)| store.want(asset, f32::from(*width) * scale, cx)));
+        }
     }
+}
+
+/// The box of an attached file: its icon, its name and its size.
+#[allow(clippy::too_many_arguments)]
+fn paint_file(at: Bounds<Pixels>, name: &str, bytes: u64, kind: &str, on: bool, theme: &Theme, window: &mut Window, cx: &mut App) {
+    let edge = if on { theme.focus } else { theme.frame };
+    window.paint_quad(fill(at, theme.note.opacity(0.03)).corner_radii(px(6.)).border_widths(px(1.)).border_color(edge));
+    let icon = Bounds::new(at.origin + point(px(11.), px(7.)), size(px(20.), px(20.)));
+    if let Some(picture) = crate::icons::line(assets::icon(kind, name), 20., 1.75, theme.accent_text, theme, cx) {
+        let _ = window.paint_image(icon, icon, Corners::default(), picture, 0, false);
+    }
+    let label = assets::size(bytes);
+    let label = window.text_system().shape_line(label.clone().into(), px(12.), &[plain(label.len(), theme.meta)], None);
+    let shape = |text: String, window: &Window| {
+        let mut run = plain(text.len(), theme.note);
+        run.font.weight = gpui::FontWeight::SEMIBOLD;
+        window.text_system().shape_line(text.into(), px(BODY), &[run], None)
+    };
+    let name = name.replace('\n', " ");
+    let room = at.size.width - label.width() - px(57.);
+    let mut line = shape(name.clone(), window);
+    if line.width() > room {
+        let cut = line.index_for_x(room - px(14.)).unwrap_or(0);
+        line = shape(format!("{}…", &name[..cut]), window);
+    }
+    let from = at.origin + point(px(39.), px(0.));
+    let _ = line.paint(from, at.size.height, TextAlign::Left, None, window, cx);
+    let _ = label.paint(from + point(line.width() + px(8.), px(0.)), at.size.height, TextAlign::Left, None, window, cx);
 }
 
 #[cfg(test)]

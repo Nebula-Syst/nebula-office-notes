@@ -22,6 +22,11 @@ pub const STYLES: [(&str, &str); 10] = [
 ];
 pub const SIZES: [f32; 14] = [8.0, 9.0, 10.0, 11.0, 12.0, 14.0, 16.0, 18.0, 20.0, 24.0, 28.0, 36.0, 48.0, 72.0];
 
+/// The biggest table the picker makes: rows and columns.
+pub const PICKER: (usize, usize) = (5, 6);
+/// Backgrounds of cells, after the colors of markers.
+pub const SHADES: [&str; 6] = ["#f2f2f2", "#d9d9d9", "#dce9f8", "#fde7d6", "#e0f2e0", "#ece2f6"];
+
 /// What the ribbon and the menus show depends on.
 pub struct About<'a> {
     pub dark: bool,
@@ -31,11 +36,16 @@ pub struct About<'a> {
     pub letters: &'a str,
     /// The text being written, if any.
     pub now: Option<&'a Now>,
+    /// The table being written in: whether it has lines and a header.
+    pub table: Option<(bool, bool)>,
     /// Its background.
     pub paper: Option<&'a str>,
     pub screen: i32,
     pub open_section: bool,
 }
+
+/// The tab that is there only in a table.
+pub const TABLE: i32 = 6;
 
 /// Every button of a tab. Those this app can't do yet are dimmed.
 pub fn tools(tab: i32, a: &About) -> Vec<Tool> {
@@ -95,7 +105,7 @@ pub fn tools(tab: i32, a: &About) -> Vec<Tool> {
             ]
         }
         2 => {
-            let mut all = off(&["table"]);
+            let mut all = vec![menu("table", "table", "Table", true)];
             all.push(line());
             all.extend(off(&["file", "printout", "picture", "screenshot", "link", "equation"]));
             all.push(line());
@@ -123,6 +133,26 @@ pub fn tools(tab: i32, a: &About) -> Vec<Tool> {
             all.push(line());
             all.push(menu("theme", ["monitor", "sun", "moon"][usize::from(a.theme).min(2)], "Theme", true));
             all
+        }
+        TABLE => {
+            let (lines, header) = a.table.unwrap_or((true, false));
+            let t = |id: &str, icon: &str| base(id, icon, true);
+            vec![
+                menu("tableDelete", "trash", "Delete", true),
+                line(),
+                t("table:above", "rowAbove"),
+                t("table:below", "rowBelow"),
+                t("table:left", "colLeft"),
+                t("table:right", "colRight"),
+                line(),
+                Tool { on: !lines, ..t("table:borders", "grid") },
+                Tool { on: header, ..t("table:header", "headerRow") },
+                menu("tableShading", "pageColor", "Shading", true),
+                menu("align", "alignLeft", "Align", true),
+                line(),
+                menu("tableSort", "sortAZ", "Sort", true),
+                t("table:text", "tableToText"),
+            ]
         }
         _ => off(&["question", "keyboard", "info"]),
     }
@@ -173,6 +203,10 @@ pub fn items(id: &str, a: &About) -> (Vec<Item>, Vec<Color>) {
         "markers" => return (vec![line(), row("no-mark", "No Color", "x", text)], colors::MARKERS.iter().map(|c| art::color(c)).collect()),
         "letters" => return (vec![line(), row("no-ink", "Automatic", "fontColor", text)], colors::LETTERS.iter().map(|c| art::color(c)).collect()),
         "paper" => return (vec![line(), check("no-paper".into(), "No Color", "", a.paper.is_none())], colors::PAPERS.iter().map(|c| art::color(if a.dark { c.dark } else { c.light })).collect()),
+        "table" => return (vec![line(), head("Touch the last cell of the table")], vec![art::color(if a.dark { "#3a3a3a" } else { "#f9f9f9" }); PICKER.0 * PICKER.1]),
+        "tableShading" => return (vec![line(), row("table:shade", "No Color", "x", true)], colors::MARKERS.iter().chain(&SHADES).map(|c| art::color(c)).collect()),
+        "tableDelete" => vec![row("table:delete", "Delete Table", "", true), row("table:columns", "Delete Column", "", true), row("table:rows", "Delete Row", "", true)],
+        "tableSort" => vec![row("table:sort:up", "Sort Ascending", "", true), row("table:sort:down", "Sort Descending", "", true)],
         "sort" => {
             let kinds = [(Sort::Manual, "None (your order)"), (Sort::Created, "Date created"), (Sort::Modified, "Date modified"), (Sort::Name, "Alphabetical")];
             std::iter::once(head("Sort pages by")).chain(kinds.into_iter().enumerate().map(|(i, (sort, label))| check(format!("sort:{i}"), label, "", a.sort == sort))).collect()

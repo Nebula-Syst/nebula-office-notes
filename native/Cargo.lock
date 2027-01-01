@@ -4483,7 +4483,6 @@ dependencies = [
 name = "nebula-notes-mobile"
 version = "0.0.1"
 dependencies = [
- "image",
  "notes-core",
  "serde_json",
  "slint",
@@ -4554,6 +4553,7 @@ name = "notes-core"
 version = "0.0.1"
 dependencies = [
  "chrono",
+ "image",
  "nebula-storage",
  "serde_json",
  "sys-locale",

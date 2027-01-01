@@ -6,10 +6,13 @@ use std::ops::Range;
 use std::path::Path;
 use std::rc::Rc;
 
-use notes_core::look::{bullets, markdown, pieces, Look, Style, BODY};
+use notes_core::assets;
+use notes_core::grid::{At, Grid};
+use notes_core::grid::Cell as Held;
+use notes_core::look::{bullets, hex, markdown, pieces, Look, Style, BODY};
 use notes_core::notes::{now, text};
 use notes_core::parts::{parts, Part};
-use notes_core::rich::{name, tag_icon, Rich};
+use notes_core::rich::{name, tag_icon, Object, Rich, OBJECT};
 use serde_json::{json, Value};
 use slint::{ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, StyledText, VecModel, Weak};
 
@@ -57,18 +60,21 @@ struct Outline {
 struct Source {
     outline: usize,
     part: usize,
-    para: usize,
     /// Its characters in the part's text, and how many at the start are note
     /// tags and their space, which are drawn apart.
     range: Range<usize>,
     lead: usize,
+    /// A picture or a file, which is not written in.
+    object: bool,
 }
 
 pub struct Page {
     pub value: Value,
     dark: bool,
-    /// Tables are never written in: their cells are made once.
+    /// Changed in place, so the cell being written keeps the keyboard.
     tables: HashMap<(usize, usize), ModelRc<Column>>,
+    /// The cell being written: its note, its part and where it is there.
+    cell: Option<(usize, usize, At)>,
     outlines: Vec<Outline>,
     sources: Vec<Source>,
     model: Rc<VecModel<Block>>,
@@ -92,7 +98,7 @@ impl Page {
             (n("y"), n("x"))
         };
         outlines.sort_by(|a, b| place(a).partial_cmp(&place(b)).unwrap_or(std::cmp::Ordering::Equal));
-        Self { value, dark: false, tables: HashMap::new(), outlines, sources: Vec::new(), model: Rc::new(VecModel::default()), pictures: HashMap::new() }
+        Self { value, dark: false, tables: HashMap::new(), cell: None, outlines, sources: Vec::new(), model: Rc::new(VecModel::default()), pictures: HashMap::new() }
     }
 
     pub fn title(&self) -> &str {
@@ -118,18 +124,16 @@ impl Page {
 
     /// Reads pictures on another thread, one at a time, and keeps only the size shown.
     fn read_pictures(&self, root: &Path, ui: Weak<App>) {
-        let wanted: Vec<String> = self.outlines.iter().flat_map(|o| &o.parts).filter_map(|p| if let Part::Picture { asset, .. } = p { Some(asset.clone()) } else { None }).collect();
+        let texts = self.outlines.iter().flat_map(|o| &o.parts).filter_map(|p| if let Part::Text(rich) = p { Some(rich) } else { None });
+        let wanted: Vec<String> = texts.flat_map(Rich::objects).filter_map(|(_, o)| if let Object::Picture { asset, .. } = o { Some(asset) } else { None }).collect();
         if wanted.is_empty() {
             return;
         }
-        let assets = root.join("assets");
+        let root = root.to_owned();
         let id = text(&self.value, "id").to_owned();
         std::thread::spawn(move || {
             for asset in wanted {
-                let read = || image::ImageReader::open(assets.join(&asset)).ok()?.with_guessed_format().ok()?.decode().ok();
-                let Some(full) = read() else { continue };
-                let small = if full.width() > PICTURE { full.thumbnail(PICTURE, u32::MAX) } else { full };
-                let small = small.into_rgba8();
+                let Some(small) = assets::path(&root, &asset).and_then(|p| assets::read(&p, PICTURE)) else { continue };
                 let pixels = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(small.as_raw(), small.width(), small.height());
                 let id = id.clone();
                 // The window may be gone.
@@ -151,29 +155,41 @@ impl Page {
     fn refresh(&mut self) {
         self.sources.clear();
         let mut blocks = Vec::new();
+        let (pictures, dark) = (&self.pictures, self.dark);
         for (o, outline) in self.outlines.iter().enumerate() {
             let first = blocks.len();
             for (p, part) in outline.parts.iter().enumerate() {
                 let framed = Block { above: 4.0, below: 4.0, ..Default::default() };
                 match part {
-                    Part::Text(rich) => text_blocks(rich, self.dark, |para, range, lead, block| {
-                        self.sources.push(Source { outline: o, part: p, para, range, lead });
-                        blocks.push(block);
+                    Part::Text(rich) => text_blocks(rich, self.dark, |range, lead, object, block| {
+                        self.sources.push(Source { outline: o, part: p, range, lead, object: object.is_some() });
+                        blocks.push(match object {
+                            Some(object) => draw(object, block, pictures, dark),
+                            None => block,
+                        });
                     }),
-                    Part::Picture { asset, .. } => {
-                        let picture = self.pictures.get(asset).cloned().unwrap_or_default();
-                        let size = picture.size();
-                        let ratio = if size.width > 0 { size.height as f32 / size.width as f32 } else { 0.6 };
-                        self.sources.push(Source { outline: o, part: p, para: 0, range: 0..0, lead: 0 });
-                        blocks.push(Block { kind: 1, picture, ratio, ..framed });
-                    }
-                    Part::Table { rows, .. } => {
-                        let columns = self.tables.entry((o, p)).or_insert_with(|| columns(rows)).clone();
-                        self.sources.push(Source { outline: o, part: p, para: 0, range: 0..0, lead: 0 });
-                        blocks.push(Block { kind: 2, columns, ..framed });
+                    Part::Table(grid) => {
+                        let new = columns(grid);
+                        let model = self.tables.entry((o, p)).or_insert_with(ModelRc::default);
+                        let same = model.row_count() == new.len() && model.iter().zip(&new).all(|(a, b)| a.cells.row_count() == b.len());
+                        if same {
+                            for (column, cells) in model.iter().zip(new) {
+                                for (i, cell) in cells.into_iter().enumerate() {
+                                    if column.cells.row_data(i).as_ref() != Some(&cell) {
+                                        column.cells.set_row_data(i, cell);
+                                    }
+                                }
+                            }
+                        } else {
+                            *model = ModelRc::new(VecModel::from(new.into_iter().map(|c| Column { cells: ModelRc::new(VecModel::from(c)) }).collect::<Vec<_>>()));
+                        }
+                        let written = self.cell.filter(|c| (c.0, c.1) == (o, p)).and_then(|c| grid.rows().nth(c.2 .0)?.get(c.2 .1));
+                        let plain = if let Some(Held::Text(rich)) = written { rich.text.as_str().into() } else { Default::default() };
+                        self.sources.push(Source { outline: o, part: p, range: 0..0, lead: 0, object: false });
+                        blocks.push(Block { kind: 2, columns: model.clone(), lines: !grid.borders_hidden(), plain, ..framed });
                     }
                     Part::Other { text, .. } => {
-                        self.sources.push(Source { outline: o, part: p, para: 0, range: 0..0, lead: 0 });
+                        self.sources.push(Source { outline: o, part: p, range: 0..0, lead: 0, object: true });
                         blocks.push(Block { kind: 3, plain: text.into(), ..framed });
                     }
                 }
@@ -195,13 +211,126 @@ impl Page {
         }
     }
 
-    fn rich(&mut self, block: usize) -> Option<(Source, &mut Rich)> {
-        let source = self.sources.get(block)?.clone();
-        let outline = &mut self.outlines[source.outline];
-        match &mut outline.parts[source.part] {
+    /// The text of a block: a paragraph's note, or the cell being written.
+    fn text(&self, block: usize) -> Option<(Source, &Rich)> {
+        let source = self.sources.get(block).filter(|s| !s.object)?.clone();
+        match &self.outlines[source.outline].parts[source.part] {
             Part::Text(rich) => Some((source, rich)),
-            _ => None,
+            Part::Table(grid) => {
+                let (row, column) = self.cell.filter(|c| (c.0, c.1) == (source.outline, source.part))?.2;
+                let Held::Text(rich) = grid.rows().nth(row)?.get(column)? else { return None };
+                Some((Source { range: 0..rich.len(), ..source }, rich))
+            }
+            Part::Other { .. } => None,
         }
+    }
+
+    fn rich(&mut self, block: usize) -> Option<(Source, &mut Rich)> {
+        let source = self.text(block)?.0;
+        match &mut self.outlines[source.outline].parts[source.part] {
+            Part::Text(rich) => Some((source, rich)),
+            Part::Table(grid) => match grid.cell(self.cell?.2)? {
+                Held::Text(rich) => Some((source, rich)),
+                Held::Still(_) => None,
+            },
+            Part::Other { .. } => None,
+        }
+    }
+
+    fn in_cell(&self, source: &Source) -> bool {
+        matches!(self.outlines[source.outline].parts[source.part], Part::Table(_))
+    }
+
+    /// Goes to a cell of a table, if it can be written in.
+    pub fn enter(&mut self, block: usize, at: At) -> Option<Spot> {
+        let source = self.sources.get(block)?;
+        self.cell = Some((source.outline, source.part, at));
+        self.refresh();
+        self.text(block).is_some().then(|| self.spot(block, None))
+    }
+
+    /// Where the cell being written is.
+    pub fn cell(&self) -> Option<At> {
+        self.cell.map(|c| c.2)
+    }
+
+    /// The table being written in: whether it has lines and a header.
+    pub fn table(&self, block: usize) -> Option<(bool, bool)> {
+        let source = self.sources.get(block)?;
+        let Part::Table(grid) = &self.outlines[source.outline].parts[source.part] else { return None };
+        self.cell.is_some().then(|| (!grid.borders_hidden(), grid.has_header()))
+    }
+
+    /// Changes the table being written in.
+    pub fn change(&mut self, block: usize, what: &str) -> Option<Spot> {
+        let source = self.sources.get(block)?.clone();
+        let (_, _, mut at) = self.cell?;
+        let Part::Table(grid) = &mut self.outlines[source.outline].parts[source.part] else { return None };
+        let (what, value) = what.split_once(':').unwrap_or((what, ""));
+        let mut text = None;
+        match what {
+            "above" => grid.insert_row(at.0),
+            "below" => {
+                grid.insert_row(at.0 + 1);
+                at.0 += 1;
+            }
+            "left" => grid.insert_column(at.1),
+            "right" => {
+                grid.insert_column(at.1 + 1);
+                at.1 += 1;
+            }
+            "borders" => grid.toggle_borders(),
+            "header" => grid.toggle_header(),
+            "shade" => grid.set_shade((at, at), (!value.is_empty()).then_some(value)),
+            "sort" => grid.sort(at.1, value == "down"),
+            "rows" if grid.delete_rows(at.0, at.0) => {}
+            "columns" if grid.delete_columns(at.1, at.1) => {}
+            "text" => text = Some(grid.to_text()),
+            "rows" | "columns" | "delete" => text = Some("<p><br></p>".into()),
+            _ => return None,
+        }
+        if let Some(html) = text {
+            self.outlines[source.outline].parts.splice(source.part..=source.part, parts(&html));
+            self.tables.clear();
+            self.cell = None;
+            self.touched(&source);
+            return self.find(&Source { range: 0..0, ..source }, 0);
+        }
+        self.cell = Some((source.outline, source.part, grid.near(at)));
+        self.touched(&source);
+        Some(self.spot(block, None))
+    }
+
+    /// Puts a table at a byte of a block's text.
+    pub fn insert_table(&mut self, block: usize, byte: usize, (rows, columns): (usize, usize)) -> Option<Spot> {
+        let (source, rich) = self.text(block)?;
+        let mut new = parts(&Grid::new(rows, columns));
+        let outline = &self.outlines[source.outline].parts;
+        let last = source.part + 1 == outline.len();
+        let mut part = source.part;
+        let from = if self.in_cell(&source) {
+            // Under the table, not inside it.
+            part += 1;
+            part
+        } else {
+            let plain = self.model.row_data(block)?.plain;
+            let at = source.range.start + source.lead + plain.get(..byte).unwrap_or(&plain).chars().count();
+            let (before, after) = rich.parted(at);
+            part += usize::from(before.is_some());
+            let end = after.map(Part::Text);
+            new = before.map(Part::Text).into_iter().chain(new).chain(end).collect();
+            source.part
+        };
+        if last && matches!(new.last(), Some(Part::Table(_))) {
+            new.extend(parts("<p><br></p>"));
+        }
+        let until = if from == source.part { from + 1 } else { from };
+        self.outlines[source.outline].parts.splice(from..until, new);
+        self.tables.clear();
+        self.cell = Some((source.outline, part, (0, 0)));
+        self.touched(&source);
+        let block = self.sources.iter().position(|s| (s.outline, s.part) == (source.outline, part))?;
+        Some(self.spot(block, None))
     }
 
     fn touched(&mut self, source: &Source) {
@@ -211,10 +340,21 @@ impl Page {
 
     /// The block that shows a paragraph, with the caret at a character of the part's text.
     fn find(&self, source: &Source, at: usize) -> Option<Spot> {
-        let (block, found) = self.sources.iter().enumerate().find(|(_, s)| s.outline == source.outline && s.part == source.part && s.range.start <= at && at <= s.range.end)?;
+        if self.in_cell(source) {
+            let block = self.sources.iter().position(|s| (s.outline, s.part) == (source.outline, source.part))?;
+            let caret = self.text(block)?.1.bytes(at);
+            return Some(Spot { block, caret, from: caret });
+        }
+        let (block, found) = self.sources.iter().enumerate().find(|(_, s)| !s.object && s.outline == source.outline && s.part == source.part && s.range.start <= at && at <= s.range.end)?;
         let plain = self.model.row_data(block)?.plain;
         let caret = plain.char_indices().nth(at.saturating_sub(found.range.start + found.lead)).map_or(plain.len(), |(i, _)| i);
         Some(Spot { block, caret, from: caret })
+    }
+
+    /// Goes to a paragraph.
+    pub fn edit(&mut self, block: usize, caret: Option<usize>) -> Spot {
+        self.cell = None;
+        self.spot(block, caret)
     }
 
     pub fn spot(&self, block: usize, caret: Option<usize>) -> Spot {
@@ -225,8 +365,9 @@ impl Page {
 
     /// The last paragraph, or a new note when the page has none to write in.
     pub fn end(&mut self) -> Option<Spot> {
+        self.cell = None;
         if let Some(block) = self.sources.len().checked_sub(1) {
-            if self.rich(block).is_some() {
+            if self.text(block).is_some() {
                 return Some(self.spot(block, None));
             }
         }
@@ -249,7 +390,8 @@ impl Page {
         rich.rewrite(from..source.range.end, new);
         let at = from + new.get(..caret).unwrap_or(new).chars().count();
         self.touched(&source);
-        new.contains('\n').then(|| self.find(&source, at)).flatten()
+        // A cell holds all its lines in one box.
+        (new.contains('\n') && !self.in_cell(&source)).then(|| self.find(&source, at)).flatten()
     }
 
     /// Joins a paragraph to the one above it in the same note.
@@ -261,7 +403,8 @@ impl Page {
             self.touched(&source);
             return self.find(&source, source.range.start);
         }
-        if source.para == 0 {
+        // Before it there is another paragraph, a picture or a file.
+        if source.range.start == 0 {
             return None;
         }
         let at = source.range.start - 1;
@@ -282,16 +425,16 @@ impl Page {
     /// How the text there looks. `range` is in bytes of the block's text.
     pub fn now(&self, block: usize, range: Range<usize>) -> Option<Now> {
         let plain = self.model.row_data(block)?.plain;
-        let source = self.sources.get(block)?;
-        let Part::Text(rich) = &self.outlines[source.outline].parts[source.part] else { return None };
+        let (source, rich) = self.text(block)?;
         let from = source.range.start + source.lead;
         let chars = |byte: usize| from + plain.get(..byte).unwrap_or(&plain).chars().count();
         let (start, end) = (chars(range.start), chars(range.end));
         // A caret looks at the letter before it.
         let at = if start == end { start.saturating_sub(1).max(from) } else { start };
         let style = rich.mark_at(at).map(|m| Style::of(m)).unwrap_or_default();
-        let look = Look::of(&rich.paras[source.para], BODY);
-        let list = rich.paras[source.para].blocks.iter().rev().find_map(|b| match name(&b.tag) {
+        let para = &rich.paras[rich.para_at(start)];
+        let look = Look::of(para, BODY);
+        let list = para.blocks.iter().rev().find_map(|b| match name(&b.tag) {
             "ul" => Some("ul"),
             "ol" => Some("ol"),
             _ => None,
@@ -305,7 +448,7 @@ impl Page {
             font: style.font.unwrap_or_else(|| "Default".into()),
             points: (style.size.unwrap_or(look.size) * 1.5).round() / 2.0,
             align: look.align as i32,
-            tags: rich.tags_at(source.range.start),
+            tags: rich.tags_at(start),
         })
     }
 
@@ -343,7 +486,7 @@ impl Page {
             "block" => rich.set_block(at..at, value),
             "tag" => rich.toggle_tag(at, value),
             "no-tags" => rich.remove_tags(at),
-            "up" | "down" => {
+            "up" | "down" if source.range.start != 0 || source.lead != 0 || what == "down" => {
                 let to = rich.move_para(source.range.start, what == "down")?;
                 let moved = to + at - source.range.start;
                 self.touched(&source);
@@ -368,14 +511,7 @@ impl Page {
     /// What to write in the page's file.
     pub fn commit(&mut self) -> Value {
         for outline in self.outlines.iter_mut().filter(|o| o.edited) {
-            let html: String = outline
-                .parts
-                .iter()
-                .map(|part| match part {
-                    Part::Text(rich) => rich.html(),
-                    Part::Picture { html, .. } | Part::Table { html, .. } | Part::Other { html, .. } => html.clone(),
-                })
-                .collect();
+            let html: String = outline.parts.iter().map(Part::html).collect();
             self.value["outlines"][outline.at]["html"] = json!(html);
             outline.edited = false;
         }
@@ -383,28 +519,51 @@ impl Page {
     }
 }
 
-/// A table by columns, which are as wide as their longest cell.
-fn columns(rows: &[Vec<notes_core::parts::Cell>]) -> ModelRc<Column> {
-    let heights: Vec<f32> = rows.iter().map(|r| r.iter().map(|c| c.text.split('\n').count()).max().unwrap_or(1) as f32 * BODY * 1.38 + 5.0).collect();
-    let count = rows.iter().map(Vec::len).max().unwrap_or(0);
-    let column = |i: usize| {
-        let cells = rows.iter().zip(&heights).map(|(row, height)| {
-            let cell = row.get(i);
-            Cell { text: cell.map(|c| c.text.as_str()).unwrap_or_default().into(), bold: cell.is_some_and(|c| c.bold), height: *height }
-        });
-        Column { cells: ModelRc::new(VecModel::from(cells.collect::<Vec<_>>())) }
-    };
-    ModelRc::new(VecModel::from((0..count).map(column).collect::<Vec<_>>()))
+/// A picture or a file, where its paragraph goes.
+fn draw(object: Object, place: Block, pictures: &HashMap<String, Image>, dark: bool) -> Block {
+    match object {
+        Object::Picture { asset, width } => {
+            let picture = pictures.get(&asset).cloned().unwrap_or_default();
+            let size = picture.size();
+            let known = size.width > 0;
+            let ratio = if known { size.height as f32 / size.width as f32 } else { 0.6 };
+            Block { kind: 1, picture, ratio, wide: width.unwrap_or(if known { size.width as f32 } else { 600.0 }), ..place }
+        }
+        Object::File { name, size, kind, .. } => {
+            let icon = art::line(assets::icon(&kind, &name), 1.75, if dark { "#cf9de9" } else { "#7a22c9" });
+            Block { kind: 4, plain: name.into(), label: assets::size(size).into(), tag: icon, ..place }
+        }
+    }
 }
 
-fn text_blocks(rich: &Rich, dark: bool, mut each: impl FnMut(usize, Range<usize>, usize, Block)) {
+/// The cells of a table by columns, which are as wide as their longest cell.
+fn columns(grid: &Grid) -> Vec<Vec<Cell>> {
+    let rows: Vec<&[Held]> = grid.rows().collect();
+    let text = |cell: &Held| match cell {
+        // Written in by its own text; one with pictures says their names.
+        Held::Text(rich) if !rich.text.contains(OBJECT) => (rich.text.clone(), true),
+        other => (other.text(), false),
+    };
+    let heights: Vec<f32> = rows.iter().map(|r| r.iter().map(|c| text(c).0.split('\n').count()).max().unwrap_or(1) as f32 * BODY * 1.38 + 5.0).collect();
+    let count = rows.iter().map(|r| r.len()).max().unwrap_or(0);
+    let cell = |row: &[Held], i: usize, height: f32| {
+        let Some(cell) = row.get(i) else { return Cell { height, ..Default::default() } };
+        let (text, can) = text(cell);
+        let shade = cell.shade().and_then(|c| hex(&c));
+        let bold = cell.is_header() || matches!(cell, Held::Text(rich) if rich.has(0..rich.len(), &["b", "strong"]));
+        Cell { text: text.into(), bold, height, can, align: cell.align() as i32, shade: art::color(shade.as_deref().unwrap_or_default()) }
+    };
+    (0..count).map(|i| rows.iter().zip(&heights).map(|(row, height)| cell(row, i, *height)).collect()).collect()
+}
+
+fn text_blocks(rich: &Rich, dark: bool, mut each: impl FnMut(Range<usize>, usize, Option<Object>, Block)) {
     let mut start = 0;
     let night = usize::from(dark);
     let lines = rich.text.split('\n').zip(pieces(rich)).zip(bullets(&rich.paras));
     for (i, (para, ((line, mut pieces), bullet))) in rich.paras.iter().zip(lines).enumerate() {
         let len = line.chars().count();
         // Its tags go apart from its letters.
-        let tags: Vec<_> = (start..start + len).map_while(|at| rich.mark_at(at)?.atom.clone()).collect();
+        let tags: Vec<_> = (start..start + len).map_while(|at| rich.mark_at(at)?.atom.clone().filter(|raw| raw.contains("\"nt-tag\""))).collect();
         let mut plain = line;
         let mut drop_first = |plain: &mut &str| {
             let Some(c) = plain.chars().next() else { return };
@@ -424,39 +583,66 @@ fn text_blocks(rich: &Rich, dark: bool, mut each: impl FnMut(usize, Range<usize>
         if look.italic {
             pieces.iter_mut().for_each(|p| p.1.italic = true);
         }
-        let size = pieces.iter().filter_map(|p| p.1.size).reduce(f32::max).unwrap_or(look.size);
-        let source = if plain.is_empty() { EMPTY.into() } else { markdown(&pieces, LINK[night]) };
-        let shown = StyledText::from_markdown(&source).unwrap_or_else(|_| StyledText::from_plain_text(plain));
-        let icon = |i: usize| {
-            tags.get(i).map_or_else(Image::default, |raw| {
-                let (icon, color) = tag_icon(raw);
-                art::line(icon, 2.0, color)
-            })
-        };
-        let first = tags.first();
-        let block = Block {
-            shown,
-            plain: plain.into(),
-            size,
-            bold: !pieces.is_empty() && pieces.iter().all(|p| p.1.bold),
-            italic: !pieces.is_empty() && pieces.iter().all(|p| p.1.italic),
-            light: look.light,
-            quote: look.quote,
-            color: art::color(look.color.unwrap_or(TEXT)[night]),
-            indent: look.indent,
-            above: look.above,
-            // Slint's rows are this much lower than the original's.
-            below: look.below + size * 0.05,
-            align: look.align as i32,
-            bullet: bullet.unwrap_or_default().into(),
-            tags: tags.len() as i32,
-            tag: icon(0),
-            tag2: icon(1),
-            check: line.starts_with(['☐', '☑']) && first.is_some(),
-            checked: line.starts_with('☑') && first.is_some(),
-            ..Default::default()
-        };
-        each(i, start..start + len, len - plain.chars().count(), block);
+        let lead = len - plain.chars().count();
+        let last = i + 1 == rich.paras.len();
+        // Pictures and files cut the paragraph: each goes in a row of its own.
+        let mut at = start + lead;
+        let mut rest = plain;
+        let mut pieces = pieces.into_iter().peekable();
+        let mut bullet = bullet;
+        let mut above = look.above;
+        let mut first = true;
+        loop {
+            let text = rest.split(OBJECT).next().unwrap_or_default();
+            let own: Vec<(String, Style)> = std::iter::from_fn(|| pieces.next_if(|p| !p.0.contains(OBJECT))).collect();
+            rest = &rest[text.len()..];
+            let count = text.chars().count();
+            let object = rich.object_at(at + count).filter(|_| !rest.is_empty());
+            let tagged = first && !tags.is_empty();
+            if !text.is_empty() || tagged || (object.is_none() && (first || last)) {
+                let size = own.iter().filter_map(|p| p.1.size).reduce(f32::max).unwrap_or(look.size);
+                let source = if text.is_empty() { EMPTY.into() } else { markdown(&own, LINK[night]) };
+                let shown = StyledText::from_markdown(&source).unwrap_or_else(|_| StyledText::from_plain_text(text));
+                let icon = |i: usize| {
+                    tags.get(i).filter(|_| tagged).map_or_else(Image::default, |raw| {
+                        let (icon, color) = tag_icon(raw);
+                        art::line(icon, 2.0, color)
+                    })
+                };
+                let block = Block {
+                    shown,
+                    plain: text.into(),
+                    size,
+                    bold: !own.is_empty() && own.iter().all(|p| p.1.bold),
+                    italic: !own.is_empty() && own.iter().all(|p| p.1.italic),
+                    light: look.light,
+                    quote: look.quote,
+                    color: art::color(look.color.unwrap_or(TEXT)[night]),
+                    indent: look.indent,
+                    above: std::mem::take(&mut above),
+                    // Slint's rows are this much lower than the original's.
+                    below: size * 0.05 + if object.is_none() { look.below } else { 0.0 },
+                    align: look.align as i32,
+                    bullet: bullet.take().unwrap_or_default().into(),
+                    tags: if tagged { tags.len() as i32 } else { 0 },
+                    tag: icon(0),
+                    tag2: icon(1),
+                    check: tagged && line.starts_with(['☐', '☑']),
+                    checked: tagged && line.starts_with('☑'),
+                    ..Default::default()
+                };
+                let lead = if first { lead } else { 0 };
+                each(at - lead..at + count, lead, None, block);
+            }
+            at += count;
+            first = false;
+            let Some(object) = object else { break };
+            let place = Block { indent: look.indent, above: std::mem::take(&mut above) + 2.0, below: 2.0, bullet: bullet.take().unwrap_or_default().into(), size: look.size, align: look.align as i32, ..Default::default() };
+            each(at..at + 1, 0, Some(object), place);
+            at += 1;
+            rest = &rest[OBJECT.len_utf8()..];
+            pieces.next();
+        }
         start += len + 1;
     }
 }
@@ -521,6 +707,44 @@ mod tests {
         p.rewrite(1, "a\nb", 3);
         assert_eq!(p.format(1, "down", 0..0).map(|s| s.block), Some(2));
         assert_eq!(p.model.row_data(1).unwrap().plain, "b");
+    }
+
+    #[test]
+    fn writes_in_a_table() {
+        let mut p = page("<p>uno dos</p>");
+        let spot = p.insert_table(1, 3, (1, 2)).unwrap();
+        assert_eq!((spot.block, p.cell()), (2, Some((0, 0))));
+        assert_eq!(p.rewrite(2, "a\nb", 3), None);
+        assert_eq!(p.format(2, "bold", 0..1), Some(Spot { block: 2, caret: 1, from: 0 }));
+        assert!(p.now(2, 0..1).unwrap().bold && p.now(1, 0..0).is_some());
+        p.change(2, "below").unwrap();
+        assert_eq!((p.cell(), p.table(2)), (Some((1, 0)), Some((true, false))));
+        p.rewrite(2, "c", 1);
+        let first = "<td><b>a</b><br>b</td>";
+        assert_eq!(html(&mut p), format!("<p>uno</p><table><tbody><tr>{first}<td><br></td></tr><tr><td>c</td><td><br></td></tr></tbody></table><p> dos</p>"));
+        p.enter(2, (0, 1)).unwrap();
+        p.change(2, "columns").unwrap();
+        p.change(2, "shade:#d9d9d9").unwrap();
+        assert!(html(&mut p).contains("<td style=\"background-color: #d9d9d9\"><b>a</b>"));
+        p.change(2, "rows").unwrap();
+        // Without its last row there is no table.
+        assert_eq!(p.change(2, "rows").map(|s| (s.block, s.caret)), Some((2, 0)));
+        assert_eq!(html(&mut p), "<p>uno</p><p><br></p><p> dos</p>");
+        assert!(p.cell().is_none() && p.change(2, "rows").is_none());
+    }
+
+    #[test]
+    fn pictures_and_files_go_in_rows_of_their_own() {
+        let mut p = page("<p>a<img data-asset=\"x.png\" style=\"width: 40px\"> b</p><p><span class=\"nt-file\" data-asset=\"y.pdf\" data-name=\"Y.pdf\" data-size=\"2048\"></span></p>");
+        let rows: Vec<_> = p.model.iter().skip(1).map(|b| (b.kind, b.plain.to_string())).collect();
+        assert_eq!(rows, [(0, "a".into()), (1, String::new()), (0, " b".into()), (4, "Y.pdf".into()), (0, String::new())]);
+        assert_eq!(p.model.row_data(4).unwrap().label, "2.0 KB");
+        assert!(p.now(2, 0..0).is_none() && p.rewrite(4, "no", 0).is_none());
+        p.rewrite(3, " bc", 3);
+        // Backspace after a picture takes it out.
+        assert_eq!(p.join(3), Some(Spot { block: 1, caret: 1, from: 1 }));
+        assert_eq!(p.join(3).map(|s| s.block), Some(2));
+        assert_eq!(html(&mut p), "<p>a bc</p><p></p>");
     }
 
     #[test]
