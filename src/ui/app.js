@@ -110,8 +110,10 @@ export class App {
     this.mobileMore = h('button.icon-btn.mobile-only', { type: 'button', 'aria-label': 'More commands' }, icon('more', 20));
     this.mobileMore.addEventListener('click', () => {
       if (this.mobileMore._menuJustClosed) return;
-      // Phones have no rail, so More carries the account menu too.
-      const items = [...fileMenu(this), { type: 'sep' }, ...this.accountItems()];
+      const items = fileMenu(this);
+      // Phones have no rail, so More carries what only the account menu has too.
+      const more = this.accountItems().filter((item) => item.label && !items.some((other) => other.label === item.label));
+      if (more.length) items.push({ type: 'sep' }, ...more);
       openMenu(this.mobileMore, items, { label: 'More commands', align: 'end' });
     });
     this.titlebar = h('header.titlebar', { role: 'banner' },
@@ -1304,6 +1306,30 @@ export class App {
         if (this.editor.ink.tool !== 'type' && !e.target.closest?.('.outline-body')) this.setTool('type');
       }
     });
+  }
+
+  /**
+   * The phone's Back button: closes what is on top, then goes up one level.
+   * False when there is nowhere left to go back to.
+   */
+  goBack() {
+    if (isMenuOpen()) closeAllMenus();
+    else if (this.closeTopDialog()) return true;
+    else if (this.reader?.close) this.reader.close();
+    else if (!this.find.el.hidden) this.find.close();
+    else if (!this.taskPanes.el.hidden) this.taskPanes.toggle(this.taskPanes.kind);
+    else if (this.state.fullPage) this.toggleFullPage();
+    else if (this.state.railView !== 'notebooks') this.closeSidePanel();
+    else if (this.isPhone() && this.root.dataset.mobileView !== 'sections') this.mobileBack.click();
+    else return false;
+    return true;
+  }
+
+  /** A dialog treats it as Esc, and may ask before closing. */
+  closeTopDialog() {
+    const dialog = [...document.querySelectorAll('dialog[open]')].at(-1);
+    dialog?.dispatchEvent(new Event('cancel', { cancelable: true }));
+    return Boolean(dialog);
   }
 
   /** F6 moves between the main regions (ribbon, panes, search, page, task pane). */

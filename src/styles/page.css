@@ -660,6 +660,10 @@ p:has(> .nt-tag[data-done="true"]) {
   .outline-resize {
     display: none !important;
   }
+  /* The system bars' margins are not part of the page. */
+  .app {
+    padding: 0 !important;
+  }
   .app,
   .workspace,
   .main,

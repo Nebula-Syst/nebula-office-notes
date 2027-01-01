@@ -219,6 +219,12 @@ textarea.input {
   margin-left: 16px;
   white-space: nowrap;
 }
+/* Nobody presses Ctrl+Alt+N on a touch screen. */
+@media (hover: none) and (pointer: coarse) {
+  .menu-shortcut {
+    display: none;
+  }
+}
 .menu-chev {
   color: var(--text-3);
   margin-right: -4px;
@@ -273,7 +279,7 @@ textarea.input {
 /* ---------- dialogs ---------- */
 .dialog {
   width: min(var(--dialog-width, 440px), calc(100vw - 24px));
-  max-height: calc(100dvh - 32px);
+  max-height: calc(100dvh - 32px - 2 * max(var(--inset-top), var(--inset-bottom)));
   padding: 0;
   border: 1px solid var(--card-line);
   border-radius: 10px;
@@ -287,7 +293,7 @@ textarea.input {
 .dialog-form {
   display: flex;
   flex-direction: column;
-  max-height: calc(100dvh - 34px);
+  max-height: calc(100dvh - 34px - 2 * max(var(--inset-top), var(--inset-bottom)));
 }
 .dialog-header {
   display: flex;
@@ -334,7 +340,7 @@ textarea.input {
    and page lists, toast.js places them by where the bar is.) */
 @media (max-width: 760px) {
   .toasts {
-    bottom: calc(16px + env(safe-area-inset-bottom));
+    bottom: calc(16px + var(--inset-bottom));
   }
 }
 .toast {
