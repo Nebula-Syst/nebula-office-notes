@@ -1,0 +1,103 @@
+name: Mobile
+
+# The Android and iOS apps. CI builds them on every change, and Release to publish them.
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Rust
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
+      - run: npm ci
+      - name: Build
+        run: |
+          export NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          npx tauri android init --ci
+          node scripts/mobile.mjs android
+          npx tauri android build --apk --target aarch64
+      # The key only exists in this step. It is the same for every app and every version:
+      # Android doesn't update an app that another key signed.
+      - name: Sign
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          tools="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
+          ks="$RUNNER_TEMP/key.jks"
+          trap 'rm -f "$ks"' EXIT
+          name=nebula-office-notes-android.apk
+          if [ -n "$KEYSTORE" ]; then
+            printf %s "$KEYSTORE" | base64 -d > "$ks"
+          elif [ "$GITHUB_REF_TYPE" = tag ]; then
+            echo "::error::Without the secret ANDROID_KEYSTORE_BASE64 the app can't be published"
+            exit 1
+          else
+            # Enough to try the app, but it can't be updated.
+            name=nebula-office-notes-android-test.apk
+            export KS_PASS=test-key
+            keytool -genkeypair -keystore "$ks" -storetype PKCS12 -alias nebula-office -keyalg RSA -keysize 2048 -validity 365 -dname CN=test -storepass "$KS_PASS"
+          fi
+          apk="$(find src-tauri/gen/android -name '*-release-unsigned.apk')"
+          mkdir out
+          "$tools/zipalign" -P 16 4 "$apk" "out/$name"
+          "$tools/apksigner" sign --ks "$ks" --ks-key-alias nebula-office --ks-pass env:KS_PASS "out/$name"
+          rm -f out/*.idsig
+          "$tools/apksigner" verify --print-certs "out/$name"
+          "$tools/aapt2" dump badging "out/$name" > "$RUNNER_TEMP/badging.txt"
+          grep -E "^package|^application-label:|SdkVersion|native-code" "$RUNNER_TEMP/badging.txt"
+          grep -qF "versionName='$(node -p "require('./package.json').version")'" "$RUNNER_TEMP/badging.txt"
+          ls -l out
+      - uses: actions/upload-artifact@v7
+        with:
+          name: android
+          path: out/*
+          if-no-files-found: error
+
+  # For the simulator only: an iPhone needs an Apple developer account.
+  ios:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - name: Rust
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+      - run: npm ci
+      - name: Build
+        run: |
+          npx tauri ios init --ci
+          node scripts/mobile.mjs ios
+          npx tauri ios build --debug --target aarch64-sim
+          app="$(find src-tauri/gen/apple/build -name '*.app' -type d | head -1)"
+          plutil -extract NSMicrophoneUsageDescription raw "$app/Info.plist"
+          mkdir out
+          ditto -c -k --keepParent "$app" out/nebula-office-notes-ios-simulator.zip
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ios-simulator
+          path: out/*
+          if-no-files-found: error

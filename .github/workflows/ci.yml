@@ -32,3 +32,6 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: cargo test --workspace --locked
+
+  mobile:
+    uses: ./.github/workflows/mobile.yml

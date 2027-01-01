@@ -100,8 +100,13 @@ jobs:
           path: out/*
           if-no-files-found: error
 
+  mobile:
+    needs: check
+    uses: ./.github/workflows/mobile.yml
+    secrets: inherit
+
   publish:
-    needs: build
+    needs: [build, mobile]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:
