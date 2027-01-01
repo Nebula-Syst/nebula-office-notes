@@ -42,6 +42,8 @@ npm run build
 cargo test --workspace
 ```
 
+En [`native`](native) hay una versión en pruebas sin navegador dentro, mucho más ligera.
+
 ## Publicar una versión
 
 GitHub compila y publica los instaladores de Windows, macOS y Linux y las apps móviles al subir un tag. La versión se sube antes

@@ -1,0 +1,838 @@
+import { ListView, Palette } from "std-widgets.slint";
+
+export struct Row {
+    id: string,
+    title: string,
+    // A page without a title.
+    faint: bool,
+    color: color,
+    indent: length,
+    selected: bool,
+    group: bool,
+    locked: bool,
+    // 0 nothing under it, 1 shown, 2 folded
+    twisty: int,
+}
+
+export struct Hit {
+    id: string,
+    title: string,
+    place: string,
+    when: string,
+    text: styled-text,
+    color: color,
+}
+
+export struct Cell { text: string, bold: bool, height: length }
+export struct Column { cells: [Cell] }
+
+export struct Block {
+    // 0 text, 1 picture, 2 table, 3 something only shown
+    kind: int,
+    shown: styled-text,
+    plain: string,
+    size: length,
+    bold: bool,
+    italic: bool,
+    light: bool,
+    quote: bool,
+    color: color,
+    indent: length,
+    above: length,
+    below: length,
+    // 0 left, 1 center, 2 right
+    align: int,
+    bullet: string,
+    // Note tags at its start, and the icons of the first two.
+    tags: int,
+    tag: image,
+    tag2: image,
+    check: bool,
+    checked: bool,
+    picture: image,
+    ratio: float,
+    columns: [Column],
+}
+
+export struct Tool {
+    id: string,
+    label: string,
+    icon: image,
+    // 0 a button, 1 a line between groups, 2 a box with a value, 3 only an arrow
+    kind: int,
+    width: length,
+    menu: bool,
+    on: bool,
+    can: bool,
+    // The color it applies.
+    bar: color,
+}
+
+export struct Item {
+    id: string,
+    label: string,
+    icon: image,
+    swatch: color,
+    // 0 a row, 1 a line, 2 a heading
+    kind: int,
+    checked: bool,
+    can: bool,
+}
+
+export global Look {
+    // 0 the system's, 1 light, 2 dark
+    in property <int> theme;
+    out property <bool> dark: theme == 2 || (theme == 0 && Palette.color-scheme == ColorScheme.dark);
+    out property <color> accent: dark ? #c086e0 : #7a22c9;
+    out property <color> accent-text: dark ? #cf9de9 : #7a22c9;
+    out property <color> chrome: dark ? #1f1f1f : #f5f5f5;
+    out property <color> card: dark ? #2b2b2b : #fbfbfb;
+    out property <color> rail: dark ? #232323 : #f3f3f3;
+    out property <color> pane: dark ? #262626 : #f9f9f9;
+    out property <color> paper: dark ? #1e1e1e : #ffffff;
+    out property <color> input: dark ? #1f1f1f : #ffffff;
+    out property <color> menu: dark ? #2d2d2d : #ffffff;
+    out property <color> active: dark ? #ffffff1a : #00000017;
+    out property <color> pressed: dark ? #0a84ff33 : #007aff24;
+    out property <color> selected: dark ? #3a3a3a : #e1e1e1;
+    out property <color> text: dark ? #ececec : #242424;
+    out property <color> text2: dark ? #c8c8c8 : #4c4c4c;
+    out property <color> text3: dark ? #a3a3a3 : #6e6e6e;
+    out property <color> disabled: dark ? #6b6b6b : #a6a6a6;
+    out property <color> line: dark ? #3a3a3a : #e1e1e1;
+    out property <color> line-strong: dark ? #4f4f4f : #c8c8c8;
+    out property <color> card-line: dark ? #383838 : #e5e5e5;
+    out property <color> title-line: dark ? #6b6b6b : #a0a0a0;
+    out property <color> note: dark ? #e8e8e8 : #1b1b1b;
+    out property <color> danger: dark ? #ff8a7f : #c42b1c;
+    out property <color> selection: dark ? #6ea4ef55 : #2b6fd644;
+}
+
+// Icons of one color, which takes the one it is given.
+export global Art {
+    in property <image> back;
+    in property <image> cloud;
+    in property <image> more;
+    in property <image> sort;
+    in property <image> plus;
+    in property <image> notebooks;
+    in property <image> search;
+    in property <image> recent;
+    in property <image> close;
+    in property <image> down;
+    in property <image> right;
+    in property <image> check;
+    in property <image> group;
+    in property <image> lock;
+    // In its own colors.
+    in property <image> share;
+}
+
+component Glyph inherits Image {
+    in property <length> size: 20px;
+    width: size;
+    height: size;
+    colorize: Look.text2;
+}
+
+component Tap inherits Rectangle {
+    in property <image> icon;
+    in property <string> label;
+    in property <color> tint: Look.text2;
+    in property <length> size: 20px;
+    callback clicked;
+    width: 40px;
+    height: 40px;
+    border-radius: 6px;
+    background: touch.pressed ? Look.active : transparent;
+    accessible-role: button;
+    accessible-label: label;
+    accessible-action-default => { root.clicked(); }
+    Glyph { size: root.size; source: icon; colorize: tint; }
+    touch := TouchArea { clicked => { root.clicked(); } }
+}
+
+component Field inherits Rectangle {
+    in property <string> hint;
+    in-out property <string> text <=> input.text;
+    in property <length> size: 13px;
+    in property <int> weight: 400;
+    in property <bool> grabs;
+    callback edited(string);
+    callback accepted;
+    callback left;
+    min-height: input.preferred-height;
+    clip: true;
+    init => { if (grabs) { input.focus(); input.select-all(); } }
+    input := TextInput {
+        width: 100%;
+        height: 100%;
+        color: Look.text;
+        font-size: size;
+        font-weight: weight;
+        single-line: true;
+        vertical-alignment: center;
+        selection-background-color: Look.selection;
+        edited => { root.edited(self.text); }
+        accepted => { root.accepted(); }
+        changed has-focus => { if (!self.has-focus) { root.left(); } }
+    }
+    if input.text == "" && hint != "": Text { text: hint; color: Look.text3; font-size: size; x: 0; height: 100%; vertical-alignment: center; }
+}
+
+component List inherits ListView {
+    in property <[Row]> rows;
+    callback open(int);
+    callback fold(int);
+    for row[i] in rows: Rectangle {
+        height: 48px;
+        background: row.selected ? Look.selected : touch.pressed ? Look.active : transparent;
+        accessible-role: list-item;
+        accessible-label: row.title;
+        accessible-action-default => { root.open(i); }
+        touch := TouchArea { clicked => { root.open(i); } }
+        HorizontalLayout {
+            padding-left: 8px + row.indent;
+            padding-right: 12px;
+            spacing: 8px;
+            if row.twisty > 0: Rectangle {
+                width: 18px;
+                Glyph { size: 14px; source: row.twisty == 2 ? Art.right : Art.down; colorize: Look.text3; }
+                // A finger needs more than the arrow.
+                TouchArea { x: -12px; width: 42px; clicked => { root.fold(i); } }
+            }
+            if row.group: VerticalLayout { alignment: center; Glyph { size: 16px; source: Art.group; colorize: Look.text3; } }
+            if !row.group && row.color.alpha > 0: VerticalLayout {
+                alignment: center;
+                Rectangle { width: 6px; height: 22px; border-radius: 3px; background: row.color; }
+            }
+            Text {
+                text: row.title;
+                color: row.faint ? Look.text3 : Look.text;
+                font-size: 16px;
+                font-italic: row.faint;
+                overflow: elide;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+            if row.locked: VerticalLayout { alignment: center; Glyph { size: 14px; source: Art.lock; colorize: Look.text3; } }
+        }
+    }
+}
+
+component Add inherits Rectangle {
+    in property <string> label;
+    callback clicked;
+    height: 44px;
+    Rectangle { y: 0; height: 1px; background: Look.line; }
+    Rectangle {
+        x: 8px;
+        width: content.preferred-width;
+        height: 36px;
+        border-radius: 6px;
+        background: touch.pressed ? Look.active : transparent;
+        accessible-role: button;
+        accessible-label: label;
+        accessible-action-default => { root.clicked(); }
+        content := HorizontalLayout {
+            padding-left: 10px;
+            padding-right: 10px;
+            spacing: 6px;
+            VerticalLayout { alignment: center; Glyph { size: 16px; source: Art.plus; colorize: Look.accent-text; } }
+            Text { text: label; color: Look.accent-text; font-size: 14px; font-weight: 600; vertical-alignment: center; }
+        }
+        touch := TouchArea { clicked => { root.clicked(); } }
+    }
+}
+
+component Place inherits Rectangle {
+    in property <image> icon;
+    in property <string> label;
+    in property <bool> on;
+    callback clicked;
+    property <color> tint: on ? Look.accent-text : Look.text2;
+    horizontal-stretch: 1;
+    accessible-role: AccessibleRole.tab;
+    accessible-label: label;
+    accessible-action-default => { root.clicked(); }
+    VerticalLayout {
+        alignment: center;
+        spacing: 2px;
+        HorizontalLayout { alignment: center; Glyph { size: 22px; source: icon; colorize: tint; } }
+        Text { text: label; color: tint; font-size: 11px; font-weight: on ? 600 : 400; horizontal-alignment: center; }
+    }
+    TouchArea { clicked => { root.clicked(); } }
+}
+
+component ToolButton inherits Rectangle {
+    in property <Tool> tool;
+    callback clicked(length, length);
+    width: tool.kind == 1 ? 7px : tool.kind == 2 ? tool.width : tool.kind == 3 ? 20px : max(40px, content.preferred-width);
+    height: 40px;
+    border-radius: 7px;
+    background: tool.on ? Look.pressed : touch.pressed && tool.can && tool.kind != 2 ? Look.active : transparent;
+    accessible-role: button;
+    accessible-label: tool.id;
+    accessible-enabled: tool.can;
+    accessible-action-default => { touch.clicked(); }
+    if tool.kind == 1: Rectangle { width: 1px; height: 28px; background: Look.line; }
+    if tool.kind == 2: Rectangle {
+        width: parent.width - 2px;
+        height: 26px;
+        border-width: 1px;
+        border-color: Look.line-strong;
+        border-radius: 4px;
+        background: Look.input;
+        HorizontalLayout {
+            padding-left: 7px;
+            padding-right: 4px;
+            Text { text: tool.label; color: Look.text; font-size: 12px; overflow: elide; vertical-alignment: center; horizontal-stretch: 1; }
+            VerticalLayout { alignment: center; Glyph { size: 12px; source: Art.down; colorize: Look.text3; } }
+        }
+    }
+    if tool.kind == 3: Glyph { size: 12px; source: Art.down; colorize: tool.can ? Look.text3 : Look.disabled; }
+    content := HorizontalLayout {
+        visible: tool.kind == 0;
+        padding-left: 9px;
+        padding-right: 9px;
+        spacing: 4px;
+        alignment: center;
+        if tool.kind == 0: VerticalLayout { alignment: center; Image { width: 20px; height: 20px; source: tool.icon; } }
+        if tool.kind == 0 && tool.label != "": Text { text: tool.label; color: tool.can ? Look.text : Look.disabled; font-size: 12px; vertical-alignment: center; }
+        if tool.kind == 0 && tool.menu: VerticalLayout { alignment: center; Glyph { size: 12px; source: Art.down; colorize: tool.can ? Look.text3 : Look.disabled; } }
+    }
+    if tool.bar.alpha > 0: Rectangle { y: 31px; width: 18px; height: 3px; border-radius: 1px; background: tool.bar; opacity: tool.can ? 1 : 0.6; }
+    touch := TouchArea {
+        enabled: tool.can;
+        clicked => { root.clicked(self.absolute-position.x, self.absolute-position.y + self.height); }
+    }
+}
+
+component Results inherits ListView {
+    in property <[Hit]> hits;
+    in property <string> current;
+    callback open(int);
+    for hit[i] in hits: Rectangle {
+        height: content.preferred-height;
+        background: hit.id == current ? Look.selected : touch.pressed ? Look.active : transparent;
+        accessible-role: list-item;
+        accessible-label: hit.title;
+        accessible-action-default => { root.open(i); }
+        touch := TouchArea { clicked => { root.open(i); } }
+        content := VerticalLayout {
+            padding-left: 14px;
+            padding-right: 14px;
+            padding-top: 9px;
+            padding-bottom: 9px;
+            spacing: 2px;
+            Text { text: hit.title; color: Look.text; font-size: 14px; font-weight: 600; overflow: elide; }
+            HorizontalLayout {
+                spacing: 5px;
+                VerticalLayout { alignment: center; Rectangle { width: 8px; height: 8px; border-radius: 2px; background: hit.color; } }
+                Text { text: hit.place; color: Look.text3; font-size: 11px; overflow: elide; horizontal-stretch: 1; }
+                Text { text: hit.when; color: Look.text3; font-size: 11px; }
+            }
+            StyledText { text: hit.text; default-color: Look.text2; default-font-size: 12px; max-lines: 2; }
+        }
+        Rectangle { y: parent.height - 1px; height: 1px; background: Look.card-line; }
+    }
+}
+
+export component App inherits Window {
+    title: "Nebula Office Notes";
+    preferred-width: 390px;
+    preferred-height: 780px;
+    background: Look.chrome;
+
+    // 0 sections, 1 pages, 2 the page
+    in property <int> screen;
+    // 0 notebooks, 1 search, 2 recent
+    in property <int> view;
+    in property <string> notebook;
+    in property <color> cover;
+    in property <string> section;
+    in property <[Row]> sections;
+    in property <[Row]> pages;
+    in property <[Hit]> hits;
+    in property <bool> searched;
+    in property <string> error;
+    // The title bar's name is being changed.
+    in-out property <bool> renaming;
+
+    in property <string> page;
+    in property <[Block]> blocks;
+    in-out property <string> page-title;
+    in property <string> day;
+    in property <string> hour;
+    in property <color> paper;
+    // The paragraph being written, or -1, and where its caret goes.
+    in-out property <int> editing: -1;
+    in property <int> caret;
+    in property <int> caret-from;
+    in property <int> focus-count;
+    property <int> from;
+    property <int> to;
+
+    in-out property <int> tab: 1;
+    in property <[Tool]> tools;
+    in property <[Item]> items;
+    in property <[color]> swatches;
+    property <length> menu-x;
+    property <length> menu-y;
+    property <int> clip-count;
+    property <string> clip-kind;
+    // 0 the system's, 1 light, 2 dark
+    out property <bool> dark: Look.dark;
+    changed dark => { root.themed(); }
+
+    callback themed;
+    callback go(int);
+    callback open-section(int);
+    callback fold-section(int);
+    callback open-page(int);
+    callback fold-page(int);
+    callback open-hit(int);
+    callback new-section;
+    callback new-page;
+    callback renamed(string);
+    callback picture(string, string, image);
+    callback back;
+    callback save;
+    callback search(string);
+    callback found;
+    callback title-edited(string);
+    callback edit(int, int);
+    callback edited(int, string, int);
+    callback join(int);
+    callback tick(int);
+    callback moved(int, int, int);
+    callback choose-tab(int);
+    callback open-menu(string);
+    callback run(string, int, int);
+    callback pick-color(int, int, int);
+
+    public function copy-text(text: string) {
+        clip.text = text;
+        clip.select-all();
+        clip.copy();
+    }
+
+    function open(id: string, x: length, y: length) {
+        menu-x = x;
+        menu-y = y;
+        root.open-menu(id);
+    }
+
+    function press(tool: Tool, x: length, y: length) {
+        if (tool.menu || tool.kind >= 2) {
+            open(tool.id, x, y);
+        } else if (tool.id == "cut" || tool.id == "copy" || tool.id == "paste") {
+            clip-kind = tool.id;
+            clip-count += 1;
+        } else {
+            root.run(tool.id, root.from, root.to);
+        }
+    }
+
+    // Only to reach the clipboard.
+    clip := TextInput { x: -100px; width: 1px; height: 1px; visible: false; }
+
+    VerticalLayout {
+        padding-top: root.safe-area-insets.top;
+        padding-bottom: max(root.safe-area-insets.bottom, root.virtual-keyboard-size.height);
+
+        HorizontalLayout {
+            height: 48px;
+            padding-left: screen > 0 && view == 0 ? 4px : 12px;
+            padding-right: 4px;
+            padding-top: 4px;
+            padding-bottom: 4px;
+            spacing: 4px;
+            if screen > 0: Tap { icon: Art.back; label: "Back"; tint: Look.text; clicked => { root.back(); } }
+            if !renaming: Text {
+                text: screen == 0 ? (view == 0 ? notebook : "Notes") : screen == 1 ? section : page-title == "" ? "Untitled Page" : page-title;
+                color: Look.text;
+                font-size: 16px;
+                font-weight: 600;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+            }
+            if renaming: name := Field {
+                text: screen == 0 ? notebook : section;
+                size: 16px;
+                weight: 600;
+                grabs: true;
+                horizontal-stretch: 1;
+                border-width: 1px;
+                border-radius: 4px;
+                border-color: Look.dark ? #6ea4ef : #2b6fd6;
+                accepted => { root.renamed(self.text); }
+                left => { root.renamed(self.text); }
+            }
+            Tap { icon: Art.cloud; label: "Save now"; size: 18px; tint: error == "" ? Look.text2 : Look.danger; clicked => { root.save(); } }
+            Rectangle {
+                width: 40px;
+                Image { source: Art.share; width: 16px; height: 16px; opacity: screen == 2 ? 1 : 0.5; }
+                TouchArea { enabled: screen == 2; clicked => { root.open("share", self.absolute-position.x, self.absolute-position.y + 40px); } }
+            }
+            more := Tap { icon: Art.more; label: "More commands"; clicked => { root.open("more", more.absolute-position.x, more.absolute-position.y + 40px); } }
+        }
+        if error != "": Text { text: error; color: Look.danger; font-size: 13px; wrap: word-wrap; }
+
+        if screen == 2: VerticalLayout {
+            padding-bottom: 4px;
+            HorizontalLayout {
+                height: 30px;
+                padding-left: 6px;
+                alignment: start;
+                for name[i] in ["File", "Home", "Insert", "Draw", "View", "Help"]: Rectangle {
+                    width: label.preferred-width + 20px;
+                    border-radius: 4px;
+                    background: tab-touch.pressed ? Look.active : transparent;
+                    accessible-role: AccessibleRole.tab;
+                    accessible-label: name;
+                    label := Text { text: name; font-size: 13px; color: i == tab ? Look.accent-text : Look.text2; font-weight: i == tab ? 600 : 400; }
+                    if i == tab: Rectangle { y: parent.height - 5px; width: parent.width - 20px; height: 3px; border-radius: 2px; background: Look.accent; }
+                    tab-touch := TouchArea {
+                        clicked => {
+                            if (i == 0) { root.open("file", self.absolute-position.x, self.absolute-position.y + 30px); } else { root.choose-tab(i); }
+                        }
+                    }
+                }
+            }
+            HorizontalLayout {
+                padding-left: 6px;
+                padding-right: 6px;
+                Rectangle {
+                    height: 46px;
+                    border-width: 1px;
+                    border-color: Look.card-line;
+                    border-radius: 8px;
+                    background: Look.card;
+                    clip: true;
+                    Flickable {
+                        x: 4px;
+                        width: parent.width - 8px;
+                        content-width: max(self.width, row.preferred-width);
+                        row := HorizontalLayout {
+                            padding-top: 3px;
+                            padding-bottom: 3px;
+                            spacing: 1px;
+                            alignment: start;
+                            for tool in tools: ToolButton { tool: tool; clicked(x, y) => { root.press(tool, x, y); } }
+                        }
+                    }
+                }
+            }
+        }
+        Rectangle { height: 1px; background: Look.line; }
+
+        if screen == 0 && view == 0: Rectangle {
+            vertical-stretch: 1;
+            background: Look.pane;
+            VerticalLayout {
+                Rectangle {
+                    height: 52px;
+                    picker := Rectangle {
+                        x: 8px;
+                        width: min(content.preferred-width, parent.width - 16px);
+                        height: 36px;
+                        border-radius: 6px;
+                        background: touch.pressed ? Look.active : transparent;
+                        content := HorizontalLayout {
+                            padding-left: 6px;
+                            padding-right: 6px;
+                            spacing: 8px;
+                            VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 14px;
+                                    height: 18px;
+                                    border-radius: 2px;
+                                    background: cover;
+                                    Rectangle { x: 10px; y: 3px; width: 2px; height: 4px; background: #ffffffd9; }
+                                    Rectangle { x: 10px; y: 9px; width: 2px; height: 4px; background: #ffffffd9; }
+                                }
+                            }
+                            Text { text: notebook; color: Look.text; font-size: 14px; font-weight: 600; overflow: elide; vertical-alignment: center; }
+                            VerticalLayout { alignment: center; Glyph { size: 14px; source: Art.down; colorize: Look.text; } }
+                        }
+                        touch := TouchArea { clicked => { root.open("notebooks", self.absolute-position.x, self.absolute-position.y + 38px); } }
+                    }
+                }
+                List { rows: sections; open(i) => { root.open-section(i); } fold(i) => { root.fold-section(i); } }
+                Add { label: "Add section"; clicked => { root.new-section(); } }
+            }
+        }
+        if screen == 1: Rectangle {
+            vertical-stretch: 1;
+            background: Look.pane;
+            VerticalLayout {
+                Rectangle {
+                    height: 52px;
+                    sort := Tap { x: parent.width - 42px; icon: Art.sort; label: "Sort pages"; size: 18px; clicked => { root.open("sort", sort.absolute-position.x, sort.absolute-position.y + 40px); } }
+                }
+                if pages.length == 0: HorizontalLayout { padding-left: 14px; padding-right: 14px; Text { text: "No pages in this section. Press Add page to start one."; color: Look.text3; font-size: 13px; wrap: word-wrap; } }
+                List { rows: pages; open(i) => { root.open-page(i); } fold(i) => { root.fold-page(i); } }
+                Add { label: "Add page"; clicked => { root.new-page(); } }
+            }
+        }
+        if screen == 0 && view > 0: Rectangle {
+            vertical-stretch: 1;
+            background: Look.pane;
+            VerticalLayout {
+                HorizontalLayout {
+                    height: 52px;
+                    padding-left: 14px;
+                    padding-right: 8px;
+                    padding-top: 6px;
+                    padding-bottom: 6px;
+                    Text { text: view == 1 ? "Search" : "Recent Notes"; color: Look.text; font-size: 15px; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
+                    Tap { icon: Art.close; label: "Close"; size: 16px; clicked => { root.go(0); } }
+                }
+                if view == 1: HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    padding-bottom: 8px;
+                    Rectangle {
+                        height: 36px;
+                        border-width: 1px;
+                        border-color: Look.line-strong;
+                        border-radius: 6px;
+                        background: Look.input;
+                        HorizontalLayout {
+                            padding-left: 9px;
+                            padding-right: 9px;
+                            spacing: 6px;
+                            VerticalLayout { alignment: center; Glyph { size: 16px; source: Art.search; colorize: Look.text3; } }
+                            Field { hint: "Search notes"; size: 15px; grabs: true; horizontal-stretch: 1; edited(text) => { root.search(text); } }
+                        }
+                    }
+                }
+                if view == 1 && searched: HorizontalLayout {
+                    padding-left: 14px;
+                    padding-top: 6px;
+                    padding-bottom: 4px;
+                    Text { text: hits.length == 1 ? "1 RESULT" : hits.length + " RESULTS"; color: Look.text3; font-size: 11px; font-weight: 600; }
+                }
+                if hits.length == 0 && !(view == 1 && searched): VerticalLayout {
+                    padding: 24px;
+                    spacing: 8px;
+                    HorizontalLayout { alignment: center; Glyph { size: 28px; source: view == 1 ? Art.search : Art.recent; colorize: Look.text3; } }
+                    Text { text: view == 1 ? "Search titles and text in your notebooks." : "Pages you edit show up here."; color: Look.text3; font-size: 13px; wrap: word-wrap; horizontal-alignment: center; }
+                }
+                Results { hits: hits; current: page; open(i) => { root.open-hit(i); } }
+            }
+        }
+        if screen == 2: Rectangle {
+            vertical-stretch: 1;
+            background: paper.alpha > 0 ? paper : Look.paper;
+            clip: true;
+            Flickable {
+                content-height: max(self.height, column.preferred-height);
+                // The rest of the paper: a touch writes at the end.
+                TouchArea { clicked => { root.edit(-1, -1); } }
+                column := VerticalLayout {
+                    width: parent.width;
+                    alignment: start;
+                    padding-top: 20px;
+                    padding-bottom: 160px;
+                    VerticalLayout {
+                        padding-left: 16px;
+                        padding-right: 16px;
+                        padding-bottom: 20px;
+                        title := Field { size: 26.67px; weight: 300; text <=> root.page-title; edited(text) => { root.title-edited(text); } accepted => { root.edit(-1, -1); } }
+                        Rectangle { height: 4px; }
+                        Rectangle { height: 1px; background: Look.title-line; }
+                        HorizontalLayout {
+                            padding-left: 14px;
+                            padding-top: 8px;
+                            spacing: 28px;
+                            alignment: start;
+                            Text { text: day; color: Look.text3; font-size: 12.67px; }
+                            Text { text: hour; color: Look.text3; font-size: 12.67px; }
+                        }
+                    }
+                    for block[i] in blocks: HorizontalLayout {
+                        padding-left: 20px + block.indent;
+                        padding-right: 20px;
+                        padding-top: block.above;
+                        padding-bottom: block.below;
+                        if block.quote: Rectangle { width: 0px; Rectangle { x: -13px; width: 3px; background: Look.title-line; } }
+                        if block.bullet != "": Rectangle {
+                            width: 0px;
+                            mark := Text { x: -self.preferred-width - 8px; text: block.bullet; color: block.color; font-size: block.size; height: 100%; }
+                        }
+                        if block.tags > 0: Rectangle {
+                            width: block.tags > 1 ? 39px : 20px;
+                            accessible-role: checkbox;
+                            accessible-checked: block.checked;
+                            accessible-label: block.plain;
+                            accessible-action-default => { root.tick(i); }
+                            Image { x: 0; y: (block.size * 1.33 - 16px) / 2; width: 16px; height: 16px; source: block.tag; }
+                            if block.tags > 1: Image { x: 19px; y: (block.size * 1.33 - 16px) / 2; width: 16px; height: 16px; source: block.tag2; }
+                            // A finger needs more than the box.
+                            TouchArea { x: -14px; y: -11px; width: 36px; height: 42px; enabled: block.check; clicked => { root.tick(i); } }
+                        }
+                        if block.kind == 0 && editing != i: StyledText {
+                            text: block.shown;
+                            default-color: block.color;
+                            default-font-size: block.size;
+                            horizontal-alignment: block.align == 0 ? TextHorizontalAlignment.left : block.align == 1 ? TextHorizontalAlignment.center : TextHorizontalAlignment.right;
+                            horizontal-stretch: 1;
+                            TouchArea { clicked => { root.edit(i, -1); } }
+                        }
+                        if block.kind == 0 && editing == i: input := TextInput {
+                            property <int> wanted: root.focus-count;
+                            property <int> clips: root.clip-count;
+                            text: block.plain;
+                            color: block.color;
+                            font-size: block.size;
+                            font-weight: block.bold ? 700 : block.light ? 300 : 400;
+                            font-italic: block.italic;
+                            horizontal-alignment: block.align == 0 ? TextHorizontalAlignment.left : block.align == 1 ? TextHorizontalAlignment.center : TextHorizontalAlignment.right;
+                            wrap: word-wrap;
+                            single-line: false;
+                            min-height: max(self.preferred-height, block.size * 1.33);
+                            horizontal-stretch: 1;
+                            selection-background-color: Look.selection;
+                            init => {
+                                self.focus();
+                                self.set-selection-offsets(root.caret-from, root.caret);
+                            }
+                            changed wanted => {
+                                self.focus();
+                                self.set-selection-offsets(root.caret-from, root.caret);
+                            }
+                            changed clips => {
+                                if (root.clip-kind == "cut") { self.cut(); }
+                                if (root.clip-kind == "copy") { self.copy(); }
+                                if (root.clip-kind == "paste") { self.paste(); }
+                            }
+                            cursor-position-changed => {
+                                root.from = min(self.cursor-position-byte-offset, self.anchor-position-byte-offset);
+                                root.to = max(self.cursor-position-byte-offset, self.anchor-position-byte-offset);
+                                root.moved(i, root.from, root.to);
+                            }
+                            edited => { root.edited(i, self.text, self.cursor-position-byte-offset); }
+                            key-pressed(event) => {
+                                if (event.text == Key.Backspace && self.cursor-position-byte-offset == 0 && self.anchor-position-byte-offset == 0) {
+                                    root.join(i);
+                                    return accept;
+                                }
+                                return reject;
+                            }
+                        }
+                        if block.kind == 1: Image {
+                            source: block.picture;
+                            image-fit: contain;
+                            height: block.ratio * (root.width - 40px - block.indent);
+                            horizontal-stretch: 1;
+                        }
+                        // A wide table is moved with a finger.
+                        if block.kind == 2: Flickable {
+                            horizontal-stretch: 1;
+                            height: table.preferred-height + 1px;
+                            content-width: max(self.width, table.preferred-width + 1px);
+                            table := HorizontalLayout {
+                                // Room for the line at the left.
+                                x: 1px;
+                                y: 1px;
+                                width: self.preferred-width;
+                                for stack in block.columns: VerticalLayout {
+                                    for cell in stack.cells: Rectangle {
+                                        min-width: 60px;
+                                        height: cell.height;
+                                        Rectangle { x: -1px; width: parent.width + 1px; height: parent.height + 1px; border-width: 1px; border-color: #a6a6a6; }
+                                        HorizontalLayout {
+                                            padding-left: 6px;
+                                            padding-right: 7px;
+                                            Text { text: cell.text; color: Look.note; font-size: 14.67px; font-weight: cell.bold ? 600 : 400; vertical-alignment: center; }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if block.kind == 3: Text { text: block.plain; color: Look.text; font-size: 14px; wrap: word-wrap; horizontal-stretch: 1; }
+                    }
+                }
+            }
+        }
+        if screen < 2: Rectangle {
+            height: 56px;
+            background: Look.rail;
+            Rectangle { y: 0; height: 1px; background: Look.line; }
+            HorizontalLayout {
+                Place { icon: Art.notebooks; label: "Notebooks"; on: view == 0; clicked => { root.go(0); } }
+                Place { icon: Art.search; label: "Search"; on: view == 1; clicked => { root.go(1); } }
+                Place { icon: Art.recent; label: "Recent"; on: view == 2; clicked => { root.go(2); } }
+            }
+        }
+    }
+
+    if items.length > 0 || swatches.length > 0: Rectangle {
+        TouchArea { clicked => { root.open-menu(""); } }
+        Rectangle {
+            x: max(8px, min(menu-x, root.width - self.width - 8px));
+            y: max(8px, min(menu-y, root.height - self.height - 8px));
+            width: 250px;
+            height: min(list.preferred-height, root.height * 0.7);
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Look.card-line;
+            background: Look.menu;
+            drop-shadow-blur: 18px;
+            drop-shadow-offset-y: 6px;
+            drop-shadow-color: #00000040;
+            clip: true;
+            Flickable {
+                content-height: list.preferred-height;
+                list := VerticalLayout {
+                    width: parent.width;
+                    padding: 4px;
+                    if swatches.length > 0: Rectangle {
+                        height: ceil(swatches.length / 6) * 38px + 6px;
+                        for hue[i] in swatches: Rectangle {
+                            x: 8px + mod(i, 6) * 38px;
+                            y: 6px + floor(i / 6) * 38px;
+                            width: 30px;
+                            height: 30px;
+                            border-radius: 4px;
+                            border-width: 1px;
+                            border-color: Look.line-strong;
+                            background: hue;
+                            TouchArea { clicked => { root.pick-color(i, root.from, root.to); } }
+                        }
+                    }
+                    for item in items: Rectangle {
+                        height: item.kind == 1 ? 9px : item.kind == 2 ? 26px : 40px;
+                        border-radius: 4px;
+                        background: item-touch.pressed && item.kind == 0 && item.can ? Look.active : transparent;
+                        accessible-role: button;
+                        accessible-label: item.label;
+                        if item.kind == 1: Rectangle { height: 1px; width: parent.width - 16px; background: Look.line; }
+                        if item.kind == 2: Text { x: 10px; text: item.label; color: Look.text3; font-size: 11px; font-weight: 600; }
+                        if item.kind == 0: HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 10px;
+                            spacing: 10px;
+                            VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 16px;
+                                    height: 16px;
+                                    if item.checked: Glyph { size: 16px; source: Art.check; colorize: Look.text; }
+                                    if !item.checked && item.swatch.alpha == 0: Image { width: 16px; height: 16px; source: item.icon; }
+                                    if !item.checked && item.swatch.alpha > 0: Rectangle { width: 14px; height: 14px; border-radius: 3px; background: item.swatch; }
+                                }
+                            }
+                            Text { text: item.label; color: item.can ? Look.text : Look.disabled; font-size: 14px; overflow: elide; vertical-alignment: center; horizontal-stretch: 1; }
+                        }
+                        item-touch := TouchArea { enabled: item.kind == 0 && item.can; clicked => { root.run(item.id, root.from, root.to); } }
+                    }
+                }
+            }
+        }
+    }
+}

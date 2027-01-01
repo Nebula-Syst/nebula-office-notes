@@ -1,0 +1,20 @@
+//! What every Nebula Office Notes shares, whatever draws it: notebooks on
+//! disk, formatted text and search.
+
+pub mod colors;
+pub mod dates;
+pub mod icons;
+mod icons_data;
+pub mod look;
+pub mod notes;
+pub mod parts;
+pub mod rich;
+
+pub use nebula_storage::Storage;
+
+/// Where to open the window, from `NOTES_AT=x,y`.
+pub fn window_place() -> Option<(i32, i32)> {
+    let at = std::env::var("NOTES_AT").ok()?;
+    let (x, y) = at.split_once(',')?;
+    Some((x.parse().ok()?, y.parse().ok()?))
+}

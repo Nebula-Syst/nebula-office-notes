@@ -1,0 +1,20 @@
+[workspace]
+members = ["core", "desktop", "mobile"]
+resolver = "2"
+
+[workspace.package]
+version = "0.0.1"
+repository = "https://github.com/Nebula-Syst/nebula-office-notes"
+edition = "2021"
+license = "AGPL-3.0-only"
+
+[workspace.dependencies]
+image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
+nebula-storage = { path = "../crates/nebula-storage" }
+notes-core = { path = "core" }
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[profile.release]
+opt-level = "s"
+codegen-units = 16
+strip = true

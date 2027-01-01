@@ -1,0 +1,3 @@
+# Ready-made shaders: GPUI needs Microsoft tools to compile them otherwise.
+[env]
+GPUI_SHADERS_DIR = { value = "desktop/shaders", relative = true }

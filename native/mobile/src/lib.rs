@@ -1,0 +1,750 @@
+//! Nebula Office Notes for phones: Rust and Slint over the same notes.
+
+mod art;
+mod menu;
+mod page;
+
+use std::cell::RefCell;
+use std::ops::Range;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use notes_core::colors;
+use notes_core::look::markdown;
+use notes_core::notes::{listed, now, read_json, text, Meta, Notes, Section, Sort};
+use notes_core::parts::{fold, page_text, snippet};
+use notes_core::Storage;
+use serde_json::{json, Value};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, StyledText, Timer, TimerMode, VecModel, Weak};
+
+use page::{Now, Page, Spot};
+
+slint::include_modules!();
+
+const SAVE_AFTER: Duration = Duration::from_millis(700);
+const TRY_AGAIN: Duration = Duration::from_secs(5);
+
+const RECENT: usize = 50;
+/// What this app remembers, beside the notes.
+const PREFS: &str = "native.json";
+
+/// A page with the words of the search.
+struct Found {
+    section: usize,
+    id: String,
+    text: String,
+    marks: Vec<Range<usize>>,
+}
+
+struct State {
+    ui: Weak<App>,
+    root: PathBuf,
+    notes: Notes,
+    section: usize,
+    page: Option<Page>,
+    /// The caret or what is selected, in bytes of the paragraph being written.
+    at: Range<usize>,
+    dirty: bool,
+    saving: Timer,
+    /// The latest search: older ones stop when it moves on.
+    search: Arc<AtomicU64>,
+    found: Arc<Mutex<Vec<Found>>>,
+    sort: Sort,
+    theme: u8,
+    dark: bool,
+    /// The last colors used.
+    marker: &'static str,
+    letters: &'static str,
+    menu: String,
+}
+
+type Shared = Rc<RefCell<State>>;
+
+fn model<T: Clone + 'static>(list: Vec<T>) -> ModelRc<T> {
+    ModelRc::new(VecModel::from(list))
+}
+
+/// Changes only the rows that are not the same, so the others stay as they are.
+fn update<T: Clone + PartialEq + 'static>(old: &ModelRc<T>, new: Vec<T>) -> Option<ModelRc<T>> {
+    if old.row_count() != new.len() {
+        return Some(model(new));
+    }
+    for (i, row) in new.into_iter().enumerate() {
+        if old.row_data(i).as_ref() != Some(&row) {
+            old.set_row_data(i, row);
+        }
+    }
+    None
+}
+
+fn titled(title: &str) -> SharedString {
+    if title.trim().is_empty() { "Untitled Page".into() } else { title.trim().into() }
+}
+
+fn hit(section: &Section, page: &Meta, found: Option<(String, Vec<Range<usize>>)>, dark: bool) -> Hit {
+    let (text, marks) = found.unwrap_or_default();
+    let mut pieces = Vec::new();
+    let mut at = 0;
+    for mark in marks {
+        pieces.push((text[at..mark.start].to_owned(), Default::default()));
+        pieces.push((text[mark.clone()].to_owned(), notes_core::look::Style { bold: true, ..Default::default() }));
+        at = mark.end;
+    }
+    pieces.push((text[at..].to_owned(), Default::default()));
+    Hit {
+        id: page.id.as_str().into(),
+        title: titled(&page.title),
+        place: format!("{} › {}", section.notebook_name, section.name).into(),
+        when: notes_core::dates::relative(&page.modified).into(),
+        text: StyledText::from_markdown(&markdown(&pieces, "")).unwrap_or_else(|_| StyledText::from_plain_text(&text)),
+        color: art::color(colors::section(&section.color, dark)),
+    }
+}
+
+impl State {
+    fn ui(&self) -> Option<App> {
+        self.ui.upgrade()
+    }
+
+    fn fail(&self, what: &str, err: &dyn std::fmt::Display) {
+        if let Some(ui) = self.ui() {
+            ui.set_error(format!("{what}: {err}").into());
+        }
+    }
+
+    fn told<T>(&self, what: &str, done: std::io::Result<T>) -> Option<T> {
+        done.map_err(|err| self.fail(what, &err)).ok()
+    }
+
+    fn notebook(&self) -> usize {
+        self.notes.sections.get(self.section).map_or(0, |s| s.notebook)
+    }
+
+    fn show_sections(&self) {
+        let Some(ui) = self.ui() else { return };
+        let notebook = self.notebook();
+        let list = self.notes.sections.iter().enumerate().filter(|(_, s)| s.notebook == notebook && !s.hidden).map(|(i, s)| Row {
+            id: s.id.as_str().into(),
+            title: s.name.as_str().into(),
+            color: art::color(colors::section(&s.color, self.dark)),
+            indent: f32::from(s.depth) * 16.0,
+            selected: i == self.section && s.group.is_none(),
+            group: s.group.is_some(),
+            locked: s.locked,
+            twisty: s.group.map_or(0, |folded| if folded { 2 } else { 1 }),
+            ..Default::default()
+        });
+        ui.set_sections(model(list.collect()));
+        if let Some(book) = self.notes.notebooks().into_iter().nth(notebook) {
+            ui.set_notebook(book.name.into());
+            ui.set_cover(art::color(colors::section(&book.color, self.dark)));
+        }
+    }
+
+    fn show_pages(&self) {
+        let (Some(section), Some(ui)) = (self.notes.sections.get(self.section), self.ui()) else { return };
+        let list = listed(&section.pages, self.sort).into_iter().map(|(at, level, parent)| {
+            let page = &section.pages[at];
+            Row {
+                id: page.id.as_str().into(),
+                title: titled(&page.title),
+                faint: page.title.trim().is_empty(),
+                indent: 7.0 + f32::from(level) * 16.0 - if parent { 12.0 } else { 0.0 },
+                selected: ui.get_page() == page.id.as_str(),
+                twisty: if parent { 1 + i32::from(page.collapsed) } else { 0 },
+                ..Default::default()
+            }
+        });
+        ui.set_section(section.name.as_str().into());
+        ui.set_pages(model(list.collect()));
+    }
+
+    fn show_recent(&self) {
+        let mut all: Vec<_> = self.notes.sections.iter().filter(|s| !s.locked).flat_map(|s| s.pages.iter().map(move |p| (s, p))).collect();
+        all.sort_by(|a, b| b.1.modified.cmp(&a.1.modified));
+        if let Some(ui) = self.ui() {
+            ui.set_hits(model(all.into_iter().take(RECENT).map(|(s, p)| hit(s, p, None, self.dark)).collect()));
+        }
+    }
+
+    fn now(&self) -> Option<Now> {
+        let block = usize::try_from(self.ui()?.get_editing()).ok()?;
+        self.page.as_ref()?.now(block, self.at.clone())
+    }
+
+    fn about<'a>(&'a self, ui: &App, now: Option<&'a Now>) -> menu::About<'a> {
+        menu::About {
+            dark: self.dark,
+            theme: self.theme,
+            sort: self.sort,
+            marker: self.marker,
+            letters: self.letters,
+            now,
+            paper: self.page.as_ref().and_then(|p| p.value["color"].as_str()),
+            screen: ui.get_screen(),
+            open_section: self.notes.sections.get(self.section).is_some_and(|s| !s.locked && s.group.is_none()),
+        }
+    }
+
+    fn show_tools(&self) {
+        let Some(ui) = self.ui().filter(|ui| ui.get_screen() == 2) else { return };
+        let now = self.now();
+        let tools = menu::tools(ui.get_tab(), &self.about(&ui, now.as_ref()));
+        if let Some(new) = update(&ui.get_tools(), tools) {
+            ui.set_tools(new);
+        }
+    }
+
+    fn show_menu(&mut self, id: &str) {
+        let Some(ui) = self.ui() else { return };
+        self.menu = id.to_owned();
+        let now = self.now();
+        let (mut items, swatches) = menu::items(id, &self.about(&ui, now.as_ref()));
+        if id == "notebooks" {
+            let row = |id: String, label: &str| Item { id: id.into(), label: label.into(), can: true, ..Default::default() };
+            items.push(Item { kind: 2, label: "Notebooks".into(), ..Default::default() });
+            let here = self.notebook();
+            items.extend(self.notes.notebooks().iter().enumerate().map(|(i, n)| Item { swatch: art::color(colors::section(&n.color, self.dark)), checked: i == here, ..row(format!("notebook:{i}"), &n.name) }));
+            items.push(Item { kind: 1, ..Default::default() });
+            items.push(Item { icon: art::command("plus", self.dark, false), ..row("new-notebook".into(), "Add Notebook") });
+            items.push(Item { icon: art::command("penLine", self.dark, false), ..row("rename".into(), "Rename Notebook") });
+        }
+        ui.set_swatches(model(swatches));
+        ui.set_items(model(items));
+    }
+
+    fn show_paper(&self) {
+        if let (Some(ui), Some(page)) = (self.ui(), &self.page) {
+            let paper = colors::paper(text(&page.value, "color"), self.dark).unwrap_or_default();
+            ui.set_paper(art::color(paper));
+        }
+    }
+
+    /// Draws everything again in the colors there are now.
+    fn show_all(&mut self) {
+        let Some(ui) = self.ui() else { return };
+        self.dark = ui.get_dark();
+        ui.global::<Art>().set_share(art::command("share", self.dark, false));
+        self.show_sections();
+        self.show_pages();
+        if ui.get_view() == 2 {
+            self.show_recent();
+        }
+        let dark = self.dark;
+        if let Some(page) = &mut self.page {
+            page.set_dark(dark);
+        }
+        self.show_paper();
+        self.show_tools();
+    }
+
+    fn open(&mut self, id: &str) {
+        if !self.save() {
+            return;
+        }
+        let value = self.notes.page(id);
+        let (Some(value), Some(ui)) = (self.told("Could not open the page", value), self.ui()) else { return };
+        if let Some(section) = self.notes.sections.iter().position(|s| s.pages.iter().any(|p| p.id == id)) {
+            self.section = section;
+        }
+        let created = text(&value, "created").to_owned();
+        let page = Page::new(value, &self.root, self.dark, &ui);
+        ui.set_page(id.into());
+        ui.set_page_title(page.title().into());
+        ui.set_day(notes_core::dates::long(&created).into());
+        ui.set_hour(notes_core::dates::time(&created).into());
+        ui.set_renaming(false);
+        ui.set_editing(-1);
+        ui.set_blocks(page.blocks());
+        ui.set_screen(2);
+        self.page = Some(page);
+        self.show_paper();
+        self.show_tools();
+    }
+
+    /// Writes what was edited. False if it couldn't.
+    fn save(&mut self) -> bool {
+        let Some(page) = self.page.as_mut().filter(|_| self.dirty) else { return true };
+        let saved = self.notes.save(&mut page.commit());
+        if self.told("Could not save", saved).is_none() {
+            return false;
+        }
+        self.dirty = false;
+        if let Some(ui) = self.ui() {
+            ui.set_error(SharedString::new());
+        }
+        true
+    }
+
+    fn remember(&self) {
+        let prefs = json!({ "theme": self.theme, "ribbon": true });
+        self.told("Could not save the settings", self.notes.files.write(PREFS, prefs.to_string().as_bytes()));
+    }
+
+    /// The paragraph to write in, with its caret.
+    fn focus(&self, spot: Spot) {
+        if let Some(ui) = self.ui() {
+            ui.set_caret(spot.caret as i32);
+            ui.set_caret_from(spot.from as i32);
+            ui.set_editing(spot.block as i32);
+            // The box it replaces takes the keyboard with it when it goes, so the
+            // new one asks for it after that.
+            let ui = self.ui.clone();
+            Timer::single_shot(Duration::ZERO, move || {
+                if let Some(ui) = ui.upgrade() {
+                    ui.set_focus_count(ui.get_focus_count().wrapping_add(1));
+                }
+            });
+        }
+    }
+
+    /// The section a row of the list stands for.
+    fn row_section(&self, row: i32) -> Option<usize> {
+        let id = self.ui()?.get_sections().row_data(row as usize)?.id;
+        self.notes.sections.iter().position(|s| s.id == id.as_str())
+    }
+
+    fn fold_section(&mut self, section: usize) {
+        let id = self.notes.sections[section].id.clone();
+        let folded = self.notes.fold(&id);
+        self.told("Could not fold it", folded);
+        self.show_sections();
+    }
+
+    /// Goes up to a list, closing the page if one is open.
+    fn leave(&mut self, screen: i32) {
+        // A page that can't be saved stays open.
+        let Some(ui) = self.ui().filter(|_| self.save()) else { return };
+        ui.set_renaming(false);
+        if ui.get_screen() == 2 {
+            ui.set_editing(-1);
+            ui.set_blocks(ModelRc::default());
+            self.page = None;
+        }
+        ui.set_screen(screen);
+        self.show_sections();
+        self.show_pages();
+        if ui.get_view() == 2 {
+            self.show_recent();
+        }
+    }
+
+    fn new_page(&mut self) {
+        let can = self.notes.sections.get(self.section).is_some_and(|s| !s.locked && s.group.is_none());
+        if !can || !self.save() {
+            return;
+        }
+        let added = self.notes.add_page(self.section);
+        if let Some(id) = self.told("Could not create the page", added) {
+            self.open(&id);
+        }
+    }
+
+    /// Adds a section, or a notebook with its first one, and asks its name.
+    fn new_section(&mut self, notebook: bool) {
+        if !self.save() {
+            return;
+        }
+        let added = if notebook { self.notes.add_notebook() } else { self.notes.add_section(self.notebook()) };
+        if let Some(section) = self.told("Could not create it", added) {
+            self.section = section;
+            self.leave(i32::from(!notebook));
+            if let Some(ui) = self.ui() {
+                ui.set_view(0);
+                ui.set_renaming(true);
+            }
+        }
+    }
+
+    fn rename(&mut self, name: &str) {
+        let Some(ui) = self.ui().filter(|ui| ui.get_renaming()) else { return };
+        ui.set_renaming(false);
+        let name = name.trim();
+        if name.is_empty() {
+            return;
+        }
+        let done = if ui.get_screen() == 0 {
+            self.notes.rename_notebook(self.notebook(), name)
+        } else {
+            let id = self.notes.sections[self.section].id.clone();
+            self.notes.rename_section(&id, name)
+        };
+        self.told("Could not change the name", done);
+        self.show_sections();
+        self.show_pages();
+    }
+}
+
+/// Runs a command that is not about the text being written. False if it is.
+fn command(state: &Shared, id: &str) -> bool {
+    let mut s = state.borrow_mut();
+    let Some(ui) = s.ui() else { return true };
+    let (what, value) = id.split_once(':').unwrap_or((id, ""));
+    match what {
+        "new-page" => s.new_page(),
+        "new-section" => s.new_section(false),
+        "new-notebook" => s.new_section(true),
+        "rename" => ui.set_renaming(true),
+        "save" => {
+            s.save();
+        }
+        "copy-page" => {
+            if let Some(page) = &mut s.page {
+                let text = page_text(&page.commit());
+                drop(s);
+                ui.invoke_copy_text(text.into());
+            }
+        }
+        "theme" => {
+            s.theme = value.parse().unwrap_or(0);
+            s.remember();
+            let theme = s.theme;
+            // The colors change at once, and that runs `themed`.
+            drop(s);
+            ui.global::<Look>().set_theme(theme.into());
+            state.borrow().show_tools();
+        }
+        "sort" => {
+            s.sort = [Sort::Manual, Sort::Created, Sort::Modified, Sort::Name][value.parse::<usize>().unwrap_or(0).min(3)];
+            s.show_pages();
+        }
+        "notebook" => {
+            let wanted = value.parse().ok();
+            if let Some(section) = s.notes.sections.iter().position(|x| Some(x.notebook) == wanted) {
+                s.section = section;
+                s.show_sections();
+            }
+        }
+        "no-paper" => set_paper(s, state, Value::Null),
+        _ => return false,
+    }
+    true
+}
+
+fn set_paper(mut s: std::cell::RefMut<State>, state: &Shared, color: Value) {
+    if let Some(page) = &mut s.page {
+        page.value["color"] = color;
+        s.show_paper();
+        drop(s);
+        edited(state);
+    }
+}
+
+fn format(state: &Shared, command: &str, range: Range<usize>) {
+    let mut s = state.borrow_mut();
+    let Some(block) = s.ui().and_then(|ui| usize::try_from(ui.get_editing()).ok()) else { return };
+    let command = match command {
+        "mark" => format!("mark:{}", s.marker),
+        "ink" => format!("ink:{}", s.letters),
+        "date" => format!("write:{}", notes_core::dates::short(&now())),
+        "time" => format!("write:{}", notes_core::dates::time(&now())),
+        "dateTime" => format!("write:{} {}", notes_core::dates::short(&now()), notes_core::dates::time(&now())),
+        other => other.to_owned(),
+    };
+    let spot = s.page.as_mut().and_then(|p| p.format(block, &command, range));
+    if let Some(spot) = spot {
+        s.at = spot.from..spot.caret;
+        s.focus(spot);
+        s.show_tools();
+        drop(s);
+        edited(state);
+    }
+}
+
+fn save_later(state: &Shared, after: Duration) {
+    let again = state.clone();
+    state.borrow().saving.start(TimerMode::SingleShot, after, move || {
+        let saved = again.borrow_mut().save();
+        if !saved {
+            save_later(&again, TRY_AGAIN);
+        }
+    });
+}
+
+fn edited(state: &Shared) {
+    state.borrow_mut().dirty = true;
+    save_later(state, SAVE_AFTER);
+}
+
+fn search(state: &Shared, query: &str) {
+    let mut s = state.borrow_mut();
+    s.save();
+    let id = s.search.fetch_add(1, Ordering::SeqCst) + 1;
+    let words: Vec<String> = fold(query).split_whitespace().map(Into::into).collect();
+    let Some(ui) = s.ui() else { return };
+    ui.set_searched(!words.is_empty());
+    ui.set_hits(ModelRc::default());
+    if words.is_empty() {
+        return;
+    }
+    let pages: Vec<(usize, String)> = s.notes.sections.iter().enumerate().filter(|(_, s)| !s.locked).flat_map(|(i, s)| s.pages.iter().map(move |p| (i, p.id.clone()))).collect();
+    let (latest, root, ui, found) = (s.search.clone(), s.root.clone(), s.ui.clone(), s.found.clone());
+    std::thread::spawn(move || {
+        let Ok(files) = Storage::open(root) else { return };
+        let mut pages_found = Vec::new();
+        // One page in memory at a time.
+        for (section, page) in pages {
+            if latest.load(Ordering::SeqCst) != id {
+                return;
+            }
+            let Ok(Some(value)) = read_json(&files, &format!("pages/{page}.json")) else { continue };
+            let text = page_text(&value);
+            let folded = fold(&text);
+            if words.iter().all(|w| folded.contains(w)) {
+                let (text, marks) = snippet(&text, &words);
+                pages_found.push(Found { section, id: page, text, marks });
+            }
+        }
+        // The window may be gone.
+        let _ = ui.upgrade_in_event_loop(move |ui| {
+            if latest.load(Ordering::SeqCst) == id {
+                if let Ok(mut found) = found.lock() {
+                    *found = pages_found;
+                }
+                ui.invoke_found();
+            }
+        });
+    });
+}
+
+/// The icons of one color: Slint paints them in the one each needs.
+fn draw_art(art: &Art) {
+    let icon = |name: &str| art::line(name, 1.75, "#000000");
+    art.set_back(icon("chevLeft"));
+    art.set_cloud(icon("cloudCheck"));
+    art.set_more(icon("more"));
+    art.set_sort(icon("sort"));
+    art.set_plus(icon("plus"));
+    art.set_notebooks(icon("notebooks"));
+    art.set_search(icon("search"));
+    art.set_recent(icon("recent"));
+    art.set_close(icon("x"));
+    art.set_down(icon("chevDown"));
+    art.set_right(icon("chevRight"));
+    art.set_check(icon("check"));
+    art.set_group(icon("sectionGroup"));
+    art.set_lock(icon("lock"));
+}
+
+pub fn run(root: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
+    let notes = Notes::open(&root)?;
+    let ui = App::new()?;
+    let prefs = read_json(&notes.files, PREFS).ok().flatten().unwrap_or_default();
+    let theme = prefs["theme"].as_u64().unwrap_or(0).min(2) as u8;
+    ui.global::<Look>().set_theme(theme.into());
+    draw_art(&ui.global::<Art>());
+    let section = notes.sections.iter().position(|s| s.group.is_none()).unwrap_or(0);
+    let state: Shared = Rc::new(RefCell::new(State {
+        ui: ui.as_weak(),
+        root,
+        notes,
+        section,
+        page: None,
+        at: 0..0,
+        dirty: false,
+        saving: Timer::default(),
+        search: Arc::default(),
+        found: Arc::default(),
+        sort: Sort::Manual,
+        theme,
+        dark: false,
+        marker: "#fff176",
+        letters: "#c00000",
+        menu: String::new(),
+    }));
+    state.borrow_mut().show_all();
+
+    let s = state.clone();
+    ui.on_themed(move || s.borrow_mut().show_all());
+    let s = state.clone();
+    ui.on_go(move |view| {
+        let mut s = s.borrow_mut();
+        let Some(ui) = s.ui() else { return };
+        s.search.fetch_add(1, Ordering::SeqCst);
+        ui.set_searched(false);
+        ui.set_hits(ModelRc::default());
+        ui.set_view(view);
+        s.leave(0);
+    });
+    let s = state.clone();
+    ui.on_open_section(move |i| {
+        let mut s = s.borrow_mut();
+        let Some(section) = s.row_section(i) else { return };
+        if s.notes.sections[section].group.is_some() {
+            s.fold_section(section);
+        } else if !s.notes.sections[section].locked {
+            s.section = section;
+            s.leave(1);
+        }
+    });
+    let s = state.clone();
+    ui.on_fold_section(move |i| {
+        let mut s = s.borrow_mut();
+        if let Some(section) = s.row_section(i) {
+            s.fold_section(section);
+        }
+    });
+    let s = state.clone();
+    ui.on_open_page(move |i| {
+        let row = s.borrow().ui().and_then(|ui| ui.get_pages().row_data(i as usize));
+        if let Some(row) = row {
+            s.borrow_mut().open(&row.id);
+        }
+    });
+    let s = state.clone();
+    ui.on_fold_page(move |i| {
+        let mut s = s.borrow_mut();
+        let row = s.ui().and_then(|ui| ui.get_pages().row_data(i as usize));
+        if let Some(row) = row {
+            let folded = s.notes.fold(&row.id);
+            s.told("Could not fold it", folded);
+            s.show_pages();
+        }
+    });
+    let s = state.clone();
+    ui.on_open_hit(move |i| {
+        let row = s.borrow().ui().and_then(|ui| ui.get_hits().row_data(i as usize));
+        if let Some(row) = row {
+            s.borrow_mut().open(&row.id);
+        }
+    });
+    let s = state.clone();
+    ui.on_new_section(move || s.borrow_mut().new_section(false));
+    let s = state.clone();
+    ui.on_renamed(move |name| {
+        // Leaving the box may come while something else is being done.
+        if let Ok(mut s) = s.try_borrow_mut() {
+            s.rename(&name);
+        }
+    });
+    let s = state.clone();
+    ui.on_found(move || {
+        let s = s.borrow();
+        let (Some(ui), Ok(found)) = (s.ui(), s.found.lock()) else { return };
+        let hits = found.iter().filter_map(|f| {
+            let section = s.notes.sections.get(f.section)?;
+            let page = section.pages.iter().find(|p| p.id == f.id)?;
+            Some(hit(section, page, Some((f.text.clone(), f.marks.clone())), s.dark))
+        });
+        ui.set_hits(model(hits.collect()));
+    });
+    let s = state.clone();
+    ui.on_save(move || {
+        s.borrow_mut().save();
+    });
+    let s = state.clone();
+    ui.on_moved(move |_, from, to| {
+        if let Ok(mut s) = s.try_borrow_mut() {
+            s.at = from as usize..to as usize;
+            s.show_tools();
+        }
+    });
+    let s = state.clone();
+    ui.on_choose_tab(move |tab| {
+        let s = s.borrow();
+        if let Some(ui) = s.ui() {
+            ui.set_tab(tab);
+            s.show_tools();
+        }
+    });
+    let s = state.clone();
+    ui.on_open_menu(move |id| s.borrow_mut().show_menu(&id));
+    let s = state.clone();
+    ui.on_run(move |id, from, to| {
+        s.borrow_mut().show_menu("");
+        if !command(&s, &id) {
+            format(&s, &id, from as usize..to as usize);
+        }
+    });
+    let s = state.clone();
+    ui.on_pick_color(move |i, from, to| {
+        let mut state = s.borrow_mut();
+        let (menu, i) = (state.menu.clone(), i as usize);
+        state.show_menu("");
+        match menu.as_str() {
+            "paper" => return set_paper(state, &s, json!(colors::PAPERS[i].id)),
+            "markers" => state.marker = colors::MARKERS[i],
+            _ => state.letters = colors::LETTERS[i],
+        }
+        drop(state);
+        format(&s, if menu == "markers" { "mark" } else { "ink" }, from as usize..to as usize);
+    });
+    let s = state.clone();
+    ui.on_picture(move |id, asset, picture| {
+        // The page may have been left meanwhile.
+        if let Some(page) = s.borrow_mut().page.as_mut().filter(|p| p.is(&id)) {
+            page.picture(&asset, picture);
+        }
+    });
+    let s = state.clone();
+    ui.on_new_page(move || s.borrow_mut().new_page());
+    let s = state.clone();
+    ui.on_back(move || {
+        let mut s = s.borrow_mut();
+        let Some(ui) = s.ui() else { return };
+        // From a page found or a recent one, back to where it was.
+        let up = if ui.get_screen() == 2 && ui.get_view() == 0 { 1 } else { 0 };
+        s.leave(up);
+    });
+    let s = state.clone();
+    ui.on_search(move |query| search(&s, &query));
+    let s = state.clone();
+    ui.on_title_edited(move |title| {
+        if let Some(page) = &mut s.borrow_mut().page {
+            page.set_title(&title);
+        }
+        edited(&s);
+    });
+    let s = state.clone();
+    ui.on_edit(move |block, caret| {
+        let mut s = s.borrow_mut();
+        let spot = s.page.as_mut().and_then(|p| if block < 0 { p.end() } else { Some(p.spot(block as usize, usize::try_from(caret).ok())) });
+        if let Some(spot) = spot {
+            s.at = spot.caret..spot.caret;
+            s.focus(spot);
+            s.show_tools();
+        }
+    });
+    let s = state.clone();
+    ui.on_edited(move |block, text, caret| {
+        let spot = s.borrow_mut().page.as_mut().and_then(|p| p.rewrite(block as usize, &text, caret as usize));
+        if let Some(spot) = spot {
+            s.borrow().focus(spot);
+        }
+        edited(&s);
+    });
+    let s = state.clone();
+    ui.on_join(move |block| {
+        let spot = s.borrow_mut().page.as_mut().and_then(|p| p.join(block as usize));
+        if let Some(spot) = spot {
+            s.borrow().focus(spot);
+            edited(&s);
+        }
+    });
+    let s = state.clone();
+    ui.on_tick(move |block| {
+        let ticked = s.borrow_mut().page.as_mut().is_some_and(|p| p.tick(block as usize));
+        if ticked {
+            edited(&s);
+        }
+    });
+    if let Some((x, y)) = notes_core::window_place() {
+        ui.window().set_position(slint::PhysicalPosition::new(x, y));
+    }
+    ui.run()?;
+    state.borrow_mut().save();
+    Ok(())
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+fn android_main(app: slint::android::AndroidApp) {
+    let root = app.internal_data_path().expect("apps have a folder").join("notes");
+    slint::android::init(app).expect("only started once");
+    if let Err(err) = run(root) {
+        panic!("{err}");
+    }
+}
