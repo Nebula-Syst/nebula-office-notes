@@ -1,6 +1,7 @@
 //! The phone's ribbon and menus, with the commands of the original.
 
 use notes_core::colors;
+use notes_core::ink::{self, Kit, Tool as Kind, PENS, SHAPES};
 use notes_core::notes::Sort;
 use notes_core::rich::NOTE_TAGS;
 use slint::{Color, Image};
@@ -42,6 +43,11 @@ pub struct About<'a> {
     pub paper: Option<&'a str>,
     pub screen: i32,
     pub open_section: bool,
+    pub kit: &'a Kit,
+    /// Something that can be deleted.
+    pub selected: bool,
+    /// What can be undone, and done again.
+    pub undo: (bool, bool),
 }
 
 /// The tab that is there only in a table.
@@ -111,25 +117,38 @@ pub fn tools(tab: i32, a: &About) -> Vec<Tool> {
             all.push(line());
             all.extend([b("date", "date"), b("time", "time"), b("dateTime", "dateTime")]);
             all.push(line());
-            all.extend(off(&["rect", "hrLine", "recordAudio", "recordVideo", "template", "insertSpace"]));
+            all.push(menu("shapes", "rect", "Shapes", true));
+            all.extend(off(&["hrLine", "recordAudio", "recordVideo", "template"]));
+            all.push(Tool { on: a.kit.tool == Kind::Space, ..base("tool:space", "insertSpace", true) });
             all
         }
         3 => {
-            let mut all = off(&["type", "lasso", "insertSpace", "eraser"]);
-            all.push(line());
-            for (i, ink) in ["#1f1f1f", "#1c5fd4", "#c42b1c", "#2b8a3e"].iter().enumerate() {
-                all.push(Tool { id: format!("pen {i}").into(), icon: art::pen("inkPen", ink, a.dark, true), ..Default::default() });
-            }
-            all.push(Tool { id: "highlighter".into(), icon: art::pen("inkHighlighter", "#ffe500", a.dark, true), ..Default::default() });
-            all.push(line());
-            all.extend(off(&["palette", "rect", "inkToShape", "trash"]));
+            let tool = |id: &str, icon: &str, kind: Kind| Tool { on: a.kit.tool == kind, ..base(id, icon, true) };
+            let pen = a.kit.pen.map(|i| &PENS[i]);
+            let icon = if a.kit.highlighter { "inkHighlighter" } else { "inkPen" };
+            let color = pen.map_or(a.kit.color.as_str(), |p| p.color);
+            let all = vec![
+                tool("tool:type", "type", Kind::Type),
+                tool("tool:lasso", "lasso", Kind::Lasso),
+                tool("tool:space", "insertSpace", Kind::Space),
+                tool("tool:eraser", "eraser", Kind::Eraser),
+                line(),
+                Tool { on: a.kit.tool == Kind::Pen, icon: art::pen(icon, color, a.dark, false), ..menu("pens", "type", "Pens", true) },
+                menu("penSettings", "palette", "", true),
+                line(),
+                Tool { on: a.kit.tool == Kind::Shape, ..menu("shapes", "rect", "Shapes", true) },
+                Tool { on: a.kit.to_shape, ..base("to-shape", "inkToShape", true) },
+                line(),
+                base("delete-ink", "trash", a.selected),
+            ];
             all
         }
         4 => {
             let mut all = vec![menu("paper", "pageColor", "Page Color", true)];
             all.extend(off(&["ruleLines"]));
             all.push(line());
-            all.extend(off(&["trash", "history", "zoomOut", "zoomIn"]));
+            all.extend(off(&["trash", "history"]));
+            all.extend([base("zoom:out", "zoomOut", true), base("zoom:in", "zoomIn", true), base("zoom:100", "zoom100", true), base("zoom:fit", "pageWidth", true)]);
             all.push(line());
             all.push(menu("theme", ["monitor", "sun", "moon"][usize::from(a.theme).min(2)], "Theme", true));
             all
@@ -176,7 +195,11 @@ pub fn items(id: &str, a: &About) -> (Vec<Item>, Vec<Color>) {
     let text = a.now.is_some();
     let list = match id {
         "more" | "file" => {
-            let mut all = vec![row("new-page", "New Page", "newPage", a.screen > 0 && a.open_section), row("new-section", "New Section", "newSection", true), row("new-notebook", "New Notebook", "notebook", true), line()];
+            let mut all = Vec::new();
+            if a.screen == 2 {
+                all.extend([row("undo", "Undo", "undo", a.undo.0), row("redo", "Redo", "redo", a.undo.1), line()]);
+            }
+            all.extend([row("new-page", "New Page", "newPage", a.screen > 0 && a.open_section), row("new-section", "New Section", "newSection", true), row("new-notebook", "New Notebook", "notebook", true), line()]);
             all.push(match a.screen {
                 0 => row("rename", "Rename Notebook", "penLine", true),
                 _ => row("rename", "Rename Section", "penLine", a.screen == 1),
@@ -185,6 +208,18 @@ pub fn items(id: &str, a: &About) -> (Vec<Item>, Vec<Color>) {
             all.extend([row("import", "Import...", "upload", false), row("export", "Export", "download", false), row("save", "Save Now", "sync", true), line(), head("Theme")]);
             all.extend(themes());
             all
+        }
+        "pens" => PENS
+            .iter()
+            .enumerate()
+            .map(|(i, p)| Item { icon: art::pen(if p.highlighter { "inkHighlighter" } else { "inkPen" }, p.color, a.dark, false), ..check(format!("pen:{i}"), p.label, "", a.kit.pen == Some(i)) })
+            .collect(),
+        "shapes" => SHAPES.iter().map(|(name, label)| row(&format!("shape:{name}"), label, name, true)).collect(),
+        "penSettings" => {
+            let mut all = vec![line(), head("Thickness")];
+            all.extend(ink::WIDTHS.iter().map(|w| check(format!("pen-width:{w}"), &format!("{w} pt"), "", a.kit.width == *w)));
+            all.extend([line(), check("pen-kind".into(), "Highlighter", "", a.kit.highlighter)]);
+            return (all, ink::COLORS.iter().map(|c| art::color(c)).collect());
         }
         "share" => vec![row("copy-page", "Copy Page as Text", "copy", true), row("mail", "Email Page", "mail", false)],
         "theme" => themes(),

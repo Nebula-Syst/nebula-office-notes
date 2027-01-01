@@ -43,6 +43,45 @@ pub const SHAPES: [(&str, &str); 7] =
 pub const BLACK: &str = "#1f1f1f";
 pub const BLACK_ON_DARK: &str = "#ececec";
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Tool {
+    Type,
+    Pen,
+    Eraser,
+    Lasso,
+    Shape,
+    Space,
+}
+
+/// The tools as they are set, for every page.
+#[derive(Clone)]
+pub struct Kit {
+    pub tool: Tool,
+    /// Which of `PENS` it is, unless its color or its width were changed.
+    pub pen: Option<usize>,
+    pub color: String,
+    pub width: f64,
+    pub highlighter: bool,
+    pub shape: &'static str,
+    /// Strokes become the shape they look like.
+    pub to_shape: bool,
+}
+
+impl Default for Kit {
+    fn default() -> Self {
+        let mut kit = Self { tool: Tool::Type, pen: None, color: String::new(), width: 0.0, highlighter: false, shape: "line", to_shape: false };
+        kit.take(0);
+        kit
+    }
+}
+
+impl Kit {
+    pub fn take(&mut self, pen: usize) {
+        let p = &PENS[pen];
+        (self.pen, self.color, self.width, self.highlighter) = (Some(pen), p.color.into(), p.width, p.highlighter);
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Form {
     /// Points with the pressure there was, and whether it is a highlighter.

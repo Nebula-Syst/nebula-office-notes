@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{canvas, div, point, px, size, App, Bounds, Context, CursorStyle, Entity, FillOptions, FillRule, Hsla, KeyDownEvent, LineCap, LineJoin, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, PathStyle, Pixels, Point, StrokeOptions, Window};
-use notes_core::ink::{Item, Rect, Seg, BLACK, BLACK_ON_DARK, PENS, P};
+pub use notes_core::ink::{Kit, Tool};
+use notes_core::ink::{Item, Rect, Seg, BLACK, BLACK_ON_DARK, P};
 use serde_json::json;
 
 use super::{color, Event, Page, Shown};
@@ -18,45 +19,6 @@ const ERASER: f64 = 6.0;
 const CLICK: f64 = 4.0;
 /// Arrows pressed one after another are undone at once.
 const NUDGES: Duration = Duration::from_millis(400);
-
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Tool {
-    Type,
-    Pen,
-    Eraser,
-    Lasso,
-    Shape,
-    Space,
-}
-
-/// The tools as they are set, for every page.
-#[derive(Clone)]
-pub struct Kit {
-    pub tool: Tool,
-    /// Which of `PENS` it is, unless its color or its width were changed.
-    pub pen: Option<usize>,
-    pub color: String,
-    pub width: f64,
-    pub highlighter: bool,
-    pub shape: &'static str,
-    /// Strokes become the shape they look like.
-    pub to_shape: bool,
-}
-
-impl Default for Kit {
-    fn default() -> Self {
-        let mut kit = Self { tool: Tool::Type, pen: None, color: String::new(), width: 0.0, highlighter: false, shape: "line", to_shape: false };
-        kit.take(0);
-        kit
-    }
-}
-
-impl Kit {
-    pub fn take(&mut self, pen: usize) {
-        let p = &PENS[pen];
-        (self.pen, self.color, self.width, self.highlighter) = (Some(pen), p.color.into(), p.width, p.highlighter);
-    }
-}
 
 /// A piece of ink with its outline, which takes long to make.
 #[derive(PartialEq)]

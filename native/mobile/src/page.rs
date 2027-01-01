@@ -1,26 +1,34 @@
 //! The open page as a column of paragraphs, which fits a phone. A paragraph
 //! is written as plain text; only the letters that change lose or take format.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::path::Path;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use notes_core::assets;
 use notes_core::grid::{At, Grid};
 use notes_core::grid::Cell as Held;
+use notes_core::ink::{Item, Kit};
 use notes_core::look::{bullets, hex, markdown, pieces, Look, Style, BODY};
-use notes_core::notes::{now, text};
+use notes_core::notes::text;
 use notes_core::parts::{parts, Part};
 use notes_core::rich::{name, tag_icon, Object, Rich, OBJECT};
 use serde_json::{json, Value};
 use slint::{ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, StyledText, VecModel, Weak};
 
+use crate::draw::{Doing, Drawn};
 use crate::menu::SIZES;
-use crate::{art, App, Block, Cell, Column};
+use crate::{art, App, Block, Cell, Column, Ink, Note};
 
 /// Wide enough for a phone's sharpest screens.
 const PICTURE: u32 = 1080;
+/// Letters written one after another are undone at once.
+const BURST: Duration = Duration::from_millis(350);
+/// Steps to undo, and the characters they may take.
+const STEPS: usize = 200;
+const BUDGET: usize = 8_000_000;
 const LINK: [&str; 2] = ["#1a5fb4", "#7fb2f0"];
 const TEXT: [&str; 2] = ["#1b1b1b", "#e8e8e8"];
 /// Kept with a paragraph without letters, which would take no room.
@@ -48,11 +56,13 @@ pub struct Spot {
     pub from: usize,
 }
 
-struct Outline {
+pub struct Outline {
     /// Its place in the file.
-    at: usize,
+    pub at: usize,
     parts: Vec<Part>,
     edited: bool,
+    /// Deleted, or left empty. It keeps its place until the page is closed.
+    pub gone: bool,
 }
 
 /// What a block on screen stands for.
@@ -70,15 +80,29 @@ struct Source {
 
 pub struct Page {
     pub value: Value,
-    dark: bool,
+    pub dark: bool,
     /// Changed in place, so the cell being written keeps the keyboard.
     tables: HashMap<(usize, usize), ModelRc<Column>>,
     /// The cell being written: its note, its part and where it is there.
     cell: Option<(usize, usize, At)>,
-    outlines: Vec<Outline>,
+    pub outlines: Vec<Outline>,
     sources: Vec<Source>,
     model: Rc<VecModel<Block>>,
     pictures: HashMap<String, Image>,
+    note_rows: Rc<VecModel<Note>>,
+    pub ink: Vec<Drawn>,
+    pub ink_rows: Rc<VecModel<Ink>>,
+    pub kit: Kit,
+    pub doing: Option<Doing>,
+    /// The ink and the notes selected.
+    pub chosen: HashSet<String>,
+    pub notes: BTreeSet<usize>,
+    /// How big each note is on screen.
+    pub sizes: HashMap<usize, (f64, f64)>,
+    /// The whole page as it was before each change.
+    undo: Vec<String>,
+    redo: Vec<String>,
+    typing: Option<(usize, Instant)>,
 }
 
 impl Page {
@@ -87,18 +111,40 @@ impl Page {
         page.dark = dark;
         page.read_pictures(root, ui.as_weak());
         page.refresh();
+        page.show_ink();
         page
     }
 
     fn read(value: Value) -> Self {
-        let mut outlines: Vec<Outline> = value["outlines"].as_array().into_iter().flatten().enumerate().map(|(at, o)| Outline { at, parts: parts(text(o, "html")), edited: false }).collect();
+        let mut outlines: Vec<Outline> = value["outlines"].as_array().into_iter().flatten().enumerate().map(|(at, o)| Outline { at, parts: parts(text(o, "html")), edited: false, gone: false }).collect();
         // Notes lie anywhere on the paper: here they go from top to bottom.
         let place = |o: &Outline| {
             let n = |key: &str| value["outlines"][o.at][key].as_f64().unwrap_or_default();
             (n("y"), n("x"))
         };
         outlines.sort_by(|a, b| place(a).partial_cmp(&place(b)).unwrap_or(std::cmp::Ordering::Equal));
-        Self { value, dark: false, tables: HashMap::new(), cell: None, outlines, sources: Vec::new(), model: Rc::new(VecModel::default()), pictures: HashMap::new() }
+        let ink = value["ink"].as_array().into_iter().flatten().filter_map(Item::parse).map(Drawn::new).collect();
+        Self {
+            value,
+            dark: false,
+            tables: HashMap::new(),
+            cell: None,
+            outlines,
+            sources: Vec::new(),
+            model: Rc::default(),
+            pictures: HashMap::new(),
+            note_rows: Rc::default(),
+            ink,
+            ink_rows: Rc::default(),
+            kit: Kit::default(),
+            doing: None,
+            chosen: HashSet::new(),
+            notes: BTreeSet::new(),
+            sizes: HashMap::new(),
+            undo: Vec::new(),
+            redo: Vec::new(),
+            typing: None,
+        }
     }
 
     pub fn title(&self) -> &str {
@@ -116,10 +162,125 @@ impl Page {
     pub fn set_dark(&mut self, dark: bool) {
         self.dark = dark;
         self.refresh();
+        self.show_ink();
     }
 
     pub fn blocks(&self) -> ModelRc<Block> {
         self.model.clone().into()
+    }
+
+    pub fn notes(&self) -> ModelRc<Note> {
+        self.note_rows.clone().into()
+    }
+
+    pub fn ink(&self) -> ModelRc<Ink> {
+        self.ink_rows.clone().into()
+    }
+
+    /// Where a note is, and its width if it was given one.
+    pub fn place(&self, note: usize) -> (f64, f64, Option<f64>) {
+        let place = &self.value["outlines"][self.outlines[note].at];
+        (place["x"].as_f64().unwrap_or(48.0), place["y"].as_f64().unwrap_or(130.0), place["w"].as_f64())
+    }
+
+    pub fn show_notes(&mut self) {
+        let mut rows = Vec::new();
+        for note in (0..self.outlines.len()).filter(|i| !self.outlines[*i].gone) {
+            let mine = |s: &&Source| s.outline == note;
+            let Some(first) = self.sources.iter().position(|s| mine(&s)) else { continue };
+            let (x, y, w) = self.place(note);
+            let by = self.moved(note);
+            let w = self.widened(note).or(w).unwrap_or_default();
+            let size = self.sizes.get(&note).copied().unwrap_or((40.0, 30.0));
+            let count = self.sources.iter().filter(mine).count() as i32;
+            rows.push(Note { id: note as i32, x: (x + by.0) as f32, y: (y + by.1) as f32, w: w as f32, wide: size.0 as f32, tall: size.1 as f32, first: first as i32, count, chosen: self.notes.contains(&note) });
+        }
+        crate::fill(&self.note_rows, rows);
+    }
+
+    /// Everything that can be undone.
+    fn snapshot(&mut self) -> String {
+        let value = self.commit();
+        json!({ "title": value["title"], "color": value["color"], "rules": value["rules"], "outlines": value["outlines"], "ink": value["ink"] }).to_string()
+    }
+
+    /// Keeps the page as it is now, before a change. Writing in the same
+    /// paragraph goes on with the last one.
+    pub fn remember(&mut self, typing: Option<usize>) {
+        let goes_on = typing.is_some() && self.typing.is_some_and(|(block, last)| Some(block) == typing && last.elapsed() < BURST);
+        self.typing = typing.map(|block| (block, Instant::now()));
+        if goes_on {
+            return;
+        }
+        let now = self.snapshot();
+        self.redo.clear();
+        self.undo.push(now);
+        while self.undo.len() > STEPS || (self.undo.len() > 10 && self.undo.iter().map(String::len).sum::<usize>() > BUDGET) {
+            self.undo.remove(0);
+        }
+    }
+
+    /// What was remembered last came to nothing.
+    pub fn forget(&mut self) {
+        self.undo.pop();
+    }
+
+    pub fn can_undo(&self) -> (bool, bool) {
+        (!self.undo.is_empty(), !self.redo.is_empty())
+    }
+
+    /// Undoes the last change, or does it again.
+    pub fn step(&mut self, back: bool) -> bool {
+        let to = if back { self.undo.pop() } else { self.redo.pop() };
+        let Some(Value::Object(to)) = to.and_then(|to| serde_json::from_str(&to).ok()) else { return false };
+        let now = self.snapshot();
+        (if back { &mut self.redo } else { &mut self.undo }).push(now);
+        for (key, value) in to {
+            self.value[&key] = if key == "ink" && value.is_null() { json!([]) } else { value };
+        }
+        let old = Self::read(std::mem::take(&mut self.value));
+        (self.value, self.outlines, self.ink) = (old.value, old.outlines, old.ink);
+        (self.cell, self.typing, self.doing) = (None, None, None);
+        self.tables.clear();
+        self.sizes.clear();
+        self.refresh();
+        self.clear_selection();
+        true
+    }
+
+    /// Starts a note at a point of the paper.
+    pub fn add_note(&mut self, x: f64, y: f64) -> Option<Spot> {
+        self.cell = None;
+        let list = self.value["outlines"].as_array_mut()?;
+        let id = notes_core::notes::new_id('o');
+        list.push(json!({ "id": id, "x": x.round().max(8.0), "y": (y - 12.0).round().max(108.0), "w": null, "html": "<p></p>" }));
+        self.outlines.push(Outline { at: list.len() - 1, parts: parts("<p></p>"), edited: false, gone: false });
+        self.refresh();
+        Some(self.spot(self.sources.len() - 1, None))
+    }
+
+    /// Notes left empty go, except the one being written. Returns how many
+    /// blocks went before it.
+    pub fn leave_empty(&mut self, editing: Option<usize>) -> usize {
+        let here = editing.and_then(|block| self.sources.get(block)).map(|s| s.outline);
+        let empty = |o: &Outline| o.parts.iter().all(|p| matches!(p, Part::Text(rich) if rich.text.trim().is_empty()));
+        let mut left = HashSet::new();
+        for (i, outline) in self.outlines.iter_mut().enumerate().filter(|(i, o)| Some(*i) != here && !o.gone && empty(o)) {
+            outline.gone = true;
+            left.insert(i);
+            self.notes.remove(&i);
+        }
+        let before = self.sources.iter().take(editing.unwrap_or_default()).filter(|s| left.contains(&s.outline)).count();
+        if !left.is_empty() {
+            self.refresh();
+        }
+        before
+    }
+
+    /// Where the widest note ends, with some room.
+    pub fn right(&self) -> f64 {
+        let notes = (0..self.outlines.len()).filter(|i| !self.outlines[*i].gone);
+        notes.map(|i| self.place(i).0 + self.sizes.get(&i).map_or(40.0, |s| s.0)).fold(300.0, f64::max) + 40.0
     }
 
     /// Reads pictures on another thread, one at a time, and keeps only the size shown.
@@ -152,12 +313,11 @@ impl Page {
     }
 
     /// Makes the blocks again, leaving alone those that are the same.
-    fn refresh(&mut self) {
+    pub fn refresh(&mut self) {
         self.sources.clear();
         let mut blocks = Vec::new();
         let (pictures, dark) = (&self.pictures, self.dark);
-        for (o, outline) in self.outlines.iter().enumerate() {
-            let first = blocks.len();
+        for (o, outline) in self.outlines.iter().enumerate().filter(|(_, o)| !o.gone) {
             for (p, part) in outline.parts.iter().enumerate() {
                 let framed = Block { above: 4.0, below: 4.0, ..Default::default() };
                 match part {
@@ -194,21 +354,9 @@ impl Page {
                     }
                 }
             }
-            // Each note is a box of its own on the paper.
-            if let Some(block) = blocks.get_mut(first).filter(|_| o > 0) {
-                block.above += 18.0;
-            }
         }
-        while self.model.row_count() > blocks.len() {
-            self.model.remove(self.model.row_count() - 1);
-        }
-        for (i, block) in blocks.into_iter().enumerate() {
-            match self.model.row_data(i) {
-                None => self.model.push(block),
-                Some(old) if old != block => self.model.set_row_data(i, block),
-                Some(_) => {}
-            }
-        }
+        crate::fill(&self.model, blocks);
+        self.show_notes();
     }
 
     /// The text of a block: a paragraph's note, or the cell being written.
@@ -363,23 +511,24 @@ impl Page {
         Spot { block, caret, from: caret }
     }
 
-    /// The last paragraph, or a new note when the page has none to write in.
+    /// The end of the last note, or a new one when the page has none to write
+    /// in.
     pub fn end(&mut self) -> Option<Spot> {
         self.cell = None;
-        if let Some(block) = self.sources.len().checked_sub(1) {
-            if self.text(block).is_some() {
-                return Some(self.spot(block, None));
-            }
+        if let Some(block) = self.sources.len().checked_sub(1).filter(|block| self.text(*block).is_some()) {
+            return Some(self.spot(block, None));
         }
-        let list = self.value["outlines"].as_array_mut()?;
-        // Below the others, where the computer's app shows it too.
-        let below = list.iter().filter_map(|o| o["y"].as_f64()).fold(f64::NEG_INFINITY, f64::max);
-        let y = if below.is_finite() { below + 400.0 } else { 130.0 };
-        let id = format!("o{}", now().replace(|c: char| !c.is_ascii_digit(), ""));
-        list.push(json!({ "id": id, "x": 48, "y": y, "w": null, "html": "<p></p>" }));
-        self.outlines.push(Outline { at: list.len() - 1, parts: parts("<p></p>"), edited: false });
-        self.refresh();
-        Some(self.spot(self.sources.len() - 1, None))
+        let under = (0..self.outlines.len()).filter(|i| !self.outlines[*i].gone).map(|i| self.place(i).1 + self.sizes.get(&i).map_or(100.0, |s| s.1) + 24.0).fold(140.0, f64::max);
+        self.add_note(48.0, under)
+    }
+
+    /// The first note, from the title.
+    pub fn first(&mut self) -> Option<Spot> {
+        self.cell = None;
+        if let Some(note) = self.sources.iter().position(|s| !s.object) {
+            return Some(Spot { block: note, caret: 0, from: 0 });
+        }
+        self.add_note(48.0, 140.0)
     }
 
     /// Takes what a paragraph's box holds now. Says where to go on writing if
@@ -515,7 +664,16 @@ impl Page {
             self.value["outlines"][outline.at]["html"] = json!(html);
             outline.edited = false;
         }
-        self.value.clone()
+        if !self.ink.is_empty() || self.value["ink"].is_array() {
+            self.value["ink"] = self.ink.iter().map(|d| d.item.value()).collect();
+        }
+        let gone: HashSet<usize> = self.outlines.iter().filter(|o| o.gone).map(|o| o.at).collect();
+        let mut value = self.value.clone();
+        if let Some(list) = value["outlines"].as_array_mut() {
+            let mut at = 0..;
+            list.retain(|_| at.next().is_some_and(|i| !gone.contains(&i)));
+        }
+        value
     }
 }
 

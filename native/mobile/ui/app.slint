@@ -60,6 +60,37 @@ export struct Block {
     columns: [Column],
 }
 
+// A note on the paper, with its blocks among those of the page.
+export struct Note { id: int, x: length, y: length, w: length, wide: length, tall: length, first: int, count: int, chosen: bool }
+
+export struct Ink {
+    path: string,
+    x: length,
+    y: length,
+    // Where its path starts.
+    left: float,
+    top: float,
+    w: length,
+    h: length,
+    fill: color,
+    line: color,
+    width: length,
+    // A highlighter, which goes under the letters.
+    under: bool,
+}
+
+// What is being done with a tool.
+export struct Over {
+    x: length,
+    y: length,
+    w: length,
+    h: length,
+    lasso: string,
+    making: bool,
+    from: length,
+    by: length,
+}
+
 export struct Tool {
     id: string,
     label: string,
@@ -111,6 +142,9 @@ export global Look {
     out property <color> title-line: dark ? #6b6b6b : #a0a0a0;
     out property <color> note: dark ? #e8e8e8 : #1b1b1b;
     out property <color> danger: dark ? #ff8a7f : #c42b1c;
+    out property <color> focus: dark ? #6ea4ef : #2b6fd6;
+    out property <color> frame: dark ? #5a5a5a : #c6c6c6;
+    out property <color> bar: dark ? #3a3a3a : #ededed;
     out property <color> selection: dark ? #6ea4ef55 : #2b6fd644;
 }
 
@@ -139,6 +173,42 @@ component Glyph inherits Image {
     width: size;
     height: size;
     colorize: Look.text2;
+}
+
+component Stroke inherits Path {
+    in property <Ink> ink;
+    x: ink.x;
+    y: ink.y;
+    width: ink.w;
+    height: ink.h;
+    viewbox-x: ink.left;
+    viewbox-y: ink.top;
+    viewbox-width: ink.w / 1px;
+    viewbox-height: ink.h / 1px;
+    commands: ink.path;
+    fill: ink.fill;
+    fill-rule: nonzero;
+    stroke: ink.line;
+    stroke-width: ink.width;
+    stroke-line-cap: round;
+    stroke-line-join: round;
+}
+
+// Where something is taken by a finger, which it tells in the page's measures.
+component Handle inherits TouchArea {
+    in property <length> ox;
+    in property <length> oy;
+    in property <float> zoom;
+    callback down(length, length);
+    callback drawing(int, length, length);
+    property <length> px: (self.x + self.mouse-x - ox) / zoom;
+    property <length> py: (self.y + self.mouse-y - oy) / zoom;
+    pointer-event(event) => {
+        if (event.kind == PointerEventKind.down) { root.down(px, py); }
+        if (event.kind == PointerEventKind.up) { root.drawing(2, px, py); }
+        if (event.kind == PointerEventKind.cancel) { root.drawing(3, 0, 0); }
+    }
+    moved => { root.drawing(1, px, py); }
 }
 
 component Tap inherits Rectangle {
@@ -367,6 +437,16 @@ export component App inherits Window {
 
     in property <string> page;
     in property <[Block]> blocks;
+    in property <[Note]> notes;
+    in property <[Ink]> ink;
+    in property <Over> over;
+    // Drawing, or whatever is not writing.
+    in property <bool> tool;
+    in property <length> wide;
+    in property <length> tall;
+    in-out property <float> zoom: 1;
+    out property <length> paper-width: board.width;
+    out property <length> paper-height: board.height;
     in-out property <string> page-title;
     in property <string> day;
     in property <string> hour;
@@ -416,6 +496,24 @@ export component App inherits Window {
     callback edited(int, string, int);
     callback join(int);
     callback tick(int);
+    callback title-done;
+    callback touched(length, length);
+    // 0 down, 1 moving, 2 up, 3 never mind
+    callback drawing(int, length, length);
+    // The ink selected, a note by its bar, or its edge.
+    callback grab(int, length, length);
+    callback grab-width(int, length, length);
+    callback sized(int, length, length);
+    callback resized;
+    changed paper-width => { root.resized(); }
+    changed paper-height => { root.resized(); }
+
+    public function zoom-to(to: float, x: length, y: length) {
+        board.zoom-to(to, x, y);
+    }
+    public function show-top() {
+        board.show-top();
+    }
     callback moved(int, int, int);
     callback choose-tab(int);
     callback open-menu(string);
@@ -637,203 +735,371 @@ export component App inherits Window {
                 Results { hits: hits; current: page; open(i) => { root.open-hit(i); } }
             }
         }
-        if screen == 2: Rectangle {
-            vertical-stretch: 1;
+        // The paper stays when a list is over it, so its size is always known.
+        board := Rectangle {
+            vertical-stretch: screen == 2 ? 1 : 0;
+            preferred-height: 0px;
+            visible: screen == 2;
+            max-height: screen == 2 ? 100000px : 0px;
             background: paper.alpha > 0 ? paper : Look.paper;
             clip: true;
-            Flickable {
-                content-height: max(self.height, column.preferred-height);
-                // The rest of the paper: a touch writes at the end.
-                TouchArea { clicked => { root.edit(-1, -1); } }
-                column := VerticalLayout {
-                    width: parent.width;
-                    alignment: start;
-                    padding-top: 20px;
-                    padding-bottom: 160px;
-                    VerticalLayout {
-                        padding-left: 16px;
-                        padding-right: 16px;
-                        padding-bottom: 20px;
-                        title := Field { size: 26.67px; weight: 300; text <=> root.page-title; edited(text) => { root.title-edited(text); } accepted => { root.edit(-1, -1); } }
-                        Rectangle { height: 4px; }
-                        Rectangle { height: 1px; background: Look.title-line; }
-                        HorizontalLayout {
-                            padding-left: 14px;
-                            padding-top: 8px;
-                            spacing: 28px;
-                            alignment: start;
-                            Text { text: day; color: Look.text3; font-size: 12.67px; }
-                            Text { text: hour; color: Look.text3; font-size: 12.67px; }
-                        }
+
+            public function zoom-to(to: float, x: length, y: length) {
+                // What is under the fingers stays there.
+                let next = clamp(to, 0.25, 4);
+                let left = (x - sheet.content-x) / zoom;
+                let top = (y - sheet.content-y) / zoom;
+                zoom = next;
+                sheet.content-width = max(self.width, wide * next);
+                sheet.content-height = max(self.height, tall * next);
+                sheet.content-x = min(0px, max(self.width - sheet.content-width, x - left * next));
+                sheet.content-y = min(0px, max(self.height - sheet.content-height, y - top * next));
+            }
+            public function show-top() {
+                sheet.content-x = 0;
+                sheet.content-y = 0;
+            }
+
+            fingers := ScaleRotateGestureHandler {
+                property <float> started-at: 1;
+                property <length> last-x;
+                property <length> last-y;
+                started => {
+                    root.drawing(3, 0, 0);
+                    self.started-at = zoom;
+                    self.last-x = self.center.x;
+                    self.last-y = self.center.y;
+                }
+                updated => {
+                    if (abs(self.scale - 1) > 0.04 || zoom != self.started-at) {
+                        board.zoom-to(self.started-at * self.scale, self.center.x, self.center.y);
                     }
-                    for block[i] in blocks: HorizontalLayout {
-                        padding-left: 20px + block.indent;
-                        padding-right: 20px;
-                        padding-top: block.above;
-                        padding-bottom: block.below;
-                        if block.quote: Rectangle { width: 0px; Rectangle { x: -13px; width: 3px; background: Look.title-line; } }
-                        if block.bullet != "": Rectangle {
-                            width: 0px;
-                            mark := Text { x: -self.preferred-width - 8px; text: block.bullet; color: block.color; font-size: block.size; height: 100%; }
-                        }
-                        if block.tags > 0: Rectangle {
-                            width: block.tags > 1 ? 39px : 20px;
-                            accessible-role: checkbox;
-                            accessible-checked: block.checked;
-                            accessible-label: block.plain;
-                            accessible-action-default => { root.tick(i); }
-                            Image { x: 0; y: (block.size * 1.33 - 16px) / 2; width: 16px; height: 16px; source: block.tag; }
-                            if block.tags > 1: Image { x: 19px; y: (block.size * 1.33 - 16px) / 2; width: 16px; height: 16px; source: block.tag2; }
-                            // A finger needs more than the box.
-                            TouchArea { x: -14px; y: -11px; width: 36px; height: 42px; enabled: block.check; clicked => { root.tick(i); } }
-                        }
-                        if block.kind == 0 && editing != i: StyledText {
-                            text: block.shown;
-                            default-color: block.color;
-                            default-font-size: block.size;
-                            horizontal-alignment: block.align == 0 ? TextHorizontalAlignment.left : block.align == 1 ? TextHorizontalAlignment.center : TextHorizontalAlignment.right;
-                            horizontal-stretch: 1;
-                            TouchArea { clicked => { root.edit(i, -1); } }
-                        }
-                        if block.kind == 0 && editing == i: input := TextInput {
-                            property <int> wanted: root.focus-count;
-                            property <int> clips: root.clip-count;
-                            text: block.plain;
-                            color: block.color;
-                            font-size: block.size;
-                            font-weight: block.bold ? 700 : block.light ? 300 : 400;
-                            font-italic: block.italic;
-                            horizontal-alignment: block.align == 0 ? TextHorizontalAlignment.left : block.align == 1 ? TextHorizontalAlignment.center : TextHorizontalAlignment.right;
-                            wrap: word-wrap;
-                            single-line: false;
-                            min-height: max(self.preferred-height, block.size * 1.33);
-                            horizontal-stretch: 1;
-                            selection-background-color: Look.selection;
-                            init => {
-                                self.focus();
-                                self.set-selection-offsets(root.caret-from, root.caret);
-                            }
-                            changed wanted => {
-                                self.focus();
-                                self.set-selection-offsets(root.caret-from, root.caret);
-                            }
-                            changed clips => {
-                                if (root.clip-kind == "cut") { self.cut(); }
-                                if (root.clip-kind == "copy") { self.copy(); }
-                                if (root.clip-kind == "paste") { self.paste(); }
-                            }
-                            cursor-position-changed => {
-                                root.from = min(self.cursor-position-byte-offset, self.anchor-position-byte-offset);
-                                root.to = max(self.cursor-position-byte-offset, self.anchor-position-byte-offset);
-                                root.moved(i, root.from, root.to);
-                            }
-                            edited => { root.edited(i, self.text, self.cursor-position-byte-offset); }
-                            key-pressed(event) => {
-                                if (event.text == Key.Backspace && self.cursor-position-byte-offset == 0 && self.anchor-position-byte-offset == 0) {
-                                    root.join(i);
-                                    return accept;
-                                }
-                                return reject;
+                    sheet.content-x = min(0px, max(board.width - sheet.content-width, sheet.content-x + self.center.x - self.last-x));
+                    sheet.content-y = min(0px, max(board.height - sheet.content-height, sheet.content-y + self.center.y - self.last-y));
+                    self.last-x = self.center.x;
+                    self.last-y = self.center.y;
+                }
+
+                sheet := Flickable {
+                    interactive: !tool;
+                    content-width: max(self.width, wide * zoom);
+                    content-height: max(self.height, tall * zoom);
+
+                    canvas := Rectangle {
+                        x: 0;
+                        y: 0;
+                        width: max(wide, sheet.width / zoom);
+                        height: max(tall, sheet.height / zoom);
+                        transform-origin: { x: 0, y: 0 };
+                        transform-scale: zoom;
+
+                        // A touch on the paper starts a note.
+                        empty := TouchArea { clicked => { root.touched(self.mouse-x, self.mouse-y); } }
+                        for stroke in ink: Rectangle { if stroke.under: Stroke { ink: stroke; } }
+
+                        VerticalLayout {
+                            x: 16px;
+                            y: 20px;
+                            width: board.width - 32px;
+                            height: self.preferred-height;
+                            title := Field { size: 26.67px; weight: 300; text <=> root.page-title; edited(text) => { root.title-edited(text); } accepted => { root.title-done(); } }
+                            Rectangle { height: 4px; }
+                            Rectangle { height: 1px; background: Look.title-line; }
+                            HorizontalLayout {
+                                padding-left: 14px;
+                                padding-top: 8px;
+                                spacing: 28px;
+                                alignment: start;
+                                Text { text: day; color: Look.text3; font-size: 12.67px; }
+                                Text { text: hour; color: Look.text3; font-size: 12.67px; }
                             }
                         }
-                        if block.kind == 1: Rectangle {
-                            horizontal-stretch: 1;
-                            height: photo.height;
-                            photo := Image {
-                                x: block.align == 0 ? 0 : block.align == 1 ? (parent.width - self.width) / 2 : parent.width - self.width;
-                                source: block.picture;
-                                image-fit: contain;
-                                width: min(block.wide, root.width - 40px - block.indent);
-                                height: block.ratio * self.width;
-                            }
-                        }
-                        if block.kind == 4: Rectangle {
-                            horizontal-stretch: 1;
-                            height: 34px;
-                            Rectangle {
-                                x: 0;
-                                width: min(chip.preferred-width, min(320px, parent.width));
-                                border-radius: 6px;
+
+                        for note in notes: box := Rectangle {
+                            property <bool> active: editing >= note.first && editing < note.first + note.count;
+                            // It wraps at the edge of the screen if that leaves a column to read.
+                            property <length> room: board.width - note.x - 16px >= 160px ? min(640px, board.width - note.x - 16px) : 640px;
+                            x: note.x;
+                            y: note.y;
+                            width: note.w > 0px ? note.w : max(40px, min(room, column.preferred-width));
+                            height: 9px + column.preferred-height;
+                            init => { root.sized(note.id, self.width, self.height); }
+                            changed width => { root.sized(note.id, self.width, self.height); }
+                            changed height => { root.sized(note.id, self.width, self.height); }
+
+                            if active || note.chosen: Rectangle {
+                                x: -6px;
+                                y: 0;
+                                width: parent.width + 12px;
+                                height: parent.height + 6px;
                                 border-width: 1px;
-                                border-color: Look.line-strong;
-                                chip := HorizontalLayout {
-                                    padding-left: 11px;
-                                    padding-right: 11px;
-                                    spacing: 8px;
-                                    VerticalLayout { alignment: center; Image { width: 20px; height: 20px; source: block.tag; } }
-                                    Text { text: block.plain; color: Look.note; font-size: 14.67px; font-weight: 600; overflow: elide; vertical-alignment: center; }
-                                    Text { text: block.label; color: Look.text3; font-size: 12px; vertical-alignment: center; }
+                                border-color: note.chosen ? Look.focus : Look.frame;
+                                Rectangle {
+                                    y: 0;
+                                    height: 9px;
+                                    background: Look.bar;
+                                    border-width: 1px;
+                                    border-color: Look.frame;
+                                    Image { width: 12px; height: 12px; source: Art.more; colorize: Look.text3; }
                                 }
                             }
-                        }
-                        // A wide table is moved with a finger.
-                        if block.kind == 2: Flickable {
-                            horizontal-stretch: 1;
-                            height: table.preferred-height + 1px;
-                            content-width: max(self.width, table.preferred-width + 1px);
-                            table := HorizontalLayout {
-                                // Room for the line at the left.
-                                x: 1px;
-                                y: 1px;
-                                width: self.preferred-width;
-                                for stack[across] in block.columns: VerticalLayout {
-                                    for cell[down] in stack.cells: Rectangle {
-                                        property <bool> written: editing == i && cell-row == down && cell-column == across;
-                                        property <color> ink: cell.shade.alpha > 0 && Look.dark ? #1b1b1b : Look.note;
-                                        min-width: 60px;
-                                        height: cell.height;
-                                        background: cell.shade;
-                                        Rectangle { x: -1px; y: -1px; width: parent.width + 1px; height: parent.height + 1px; border-width: 1px; border-color: block.lines ? #a6a6a6 : transparent; }
-                                        if !written: TouchArea { enabled: cell.can; clicked => { root.edit-cell(i, down, across); } }
-                                        HorizontalLayout {
-                                            padding-left: 6px;
-                                            padding-right: 7px;
-                                            if !written: Text {
-                                                text: cell.text;
-                                                color: ink;
-                                                font-size: 14.67px;
-                                                font-weight: cell.bold ? 600 : 400;
-                                                vertical-alignment: center;
-                                                horizontal-alignment: cell.align == 0 ? TextHorizontalAlignment.left : cell.align == 1 ? TextHorizontalAlignment.center : TextHorizontalAlignment.right;
-                                            }
-                                            if written: TextInput {
-                                                property <int> wanted: root.focus-count;
-                                                property <int> clips: root.clip-count;
-                                                text: cell.text;
-                                                color: ink;
-                                                font-size: 14.67px;
-                                                font-weight: cell.bold ? 600 : 400;
-                                                vertical-alignment: center;
-                                                horizontal-alignment: cell.align == 0 ? TextHorizontalAlignment.left : cell.align == 1 ? TextHorizontalAlignment.center : TextHorizontalAlignment.right;
-                                                single-line: false;
-                                                selection-background-color: Look.selection;
-                                                init => {
-                                                    self.focus();
-                                                    self.set-selection-offsets(root.caret-from, root.caret);
+                            column := VerticalLayout {
+                                y: 9px;
+                                width: parent.width;
+                                height: self.preferred-height;
+                                for k in note.count: HorizontalLayout {
+                                    property <int> i: note.first + k;
+                                    property <Block> block: blocks[i];
+                        padding-left: block.indent;
+                                padding-top: block.above;
+                                padding-bottom: block.below;
+                                if block.quote: Rectangle { width: 0px; Rectangle { x: -13px; width: 3px; background: Look.title-line; } }
+                                if block.bullet != "": Rectangle {
+                                    width: 0px;
+                                    mark := Text { x: -self.preferred-width - 8px; text: block.bullet; color: block.color; font-size: block.size; height: 100%; }
+                                }
+                                if block.tags > 0: Rectangle {
+                                    width: block.tags > 1 ? 39px : 20px;
+                                    accessible-role: checkbox;
+                                    accessible-checked: block.checked;
+                                    accessible-label: block.plain;
+                                    accessible-action-default => { root.tick(i); }
+                                    Image { x: 0; y: (block.size * 1.33 - 16px) / 2; width: 16px; height: 16px; source: block.tag; }
+                                    if block.tags > 1: Image { x: 19px; y: (block.size * 1.33 - 16px) / 2; width: 16px; height: 16px; source: block.tag2; }
+                                    // A finger needs more than the box.
+                                    TouchArea { x: -14px; y: -11px; width: 36px; height: 42px; enabled: block.check; clicked => { root.tick(i); } }
+                                }
+                                if block.kind == 0 && editing != i: StyledText {
+                                    text: block.shown;
+                                    default-color: block.color;
+                                    default-font-size: block.size;
+                                    horizontal-alignment: block.align == 0 ? TextHorizontalAlignment.left : block.align == 1 ? TextHorizontalAlignment.center : TextHorizontalAlignment.right;
+                                    horizontal-stretch: 1;
+                                    TouchArea { clicked => { root.edit(i, -1); } }
+                                }
+                                if block.kind == 0 && editing == i: input := TextInput {
+                                    property <int> wanted: root.focus-count;
+                                    property <int> clips: root.clip-count;
+                                    text: block.plain;
+                                    color: block.color;
+                                    font-size: block.size;
+                                    font-weight: block.bold ? 700 : block.light ? 300 : 400;
+                                    font-italic: block.italic;
+                                    horizontal-alignment: block.align == 0 ? TextHorizontalAlignment.left : block.align == 1 ? TextHorizontalAlignment.center : TextHorizontalAlignment.right;
+                                    wrap: word-wrap;
+                                    single-line: false;
+                                    min-height: max(self.preferred-height, block.size * 1.33);
+                                    horizontal-stretch: 1;
+                                    selection-background-color: Look.selection;
+                                    init => {
+                                        self.focus();
+                                        self.set-selection-offsets(root.caret-from, root.caret);
+                                    }
+                                    changed wanted => {
+                                        self.focus();
+                                        self.set-selection-offsets(root.caret-from, root.caret);
+                                    }
+                                    changed clips => {
+                                        if (root.clip-kind == "cut") { self.cut(); }
+                                        if (root.clip-kind == "copy") { self.copy(); }
+                                        if (root.clip-kind == "paste") { self.paste(); }
+                                    }
+                                    cursor-position-changed => {
+                                        root.from = min(self.cursor-position-byte-offset, self.anchor-position-byte-offset);
+                                        root.to = max(self.cursor-position-byte-offset, self.anchor-position-byte-offset);
+                                        root.moved(i, root.from, root.to);
+                                    }
+                                    edited => { root.edited(i, self.text, self.cursor-position-byte-offset); }
+                                    key-pressed(event) => {
+                                        if (event.text == Key.Backspace && self.cursor-position-byte-offset == 0 && self.anchor-position-byte-offset == 0) {
+                                            root.join(i);
+                                            return accept;
+                                        }
+                                        return reject;
+                                    }
+                                }
+                                if block.kind == 1: Rectangle {
+                                    horizontal-stretch: 1;
+                                    height: photo.height;
+                                    photo := Image {
+                                        x: block.align == 0 ? 0 : block.align == 1 ? (parent.width - self.width) / 2 : parent.width - self.width;
+                                        source: block.picture;
+                                        image-fit: contain;
+                                        width: min(block.wide, note.w > 0px ? note.w - block.indent : max(100px, box.room - block.indent));
+                                        height: block.ratio * self.width;
+                                    }
+                                }
+                                if block.kind == 4: Rectangle {
+                                    horizontal-stretch: 1;
+                                    height: 34px;
+                                    Rectangle {
+                                        x: 0;
+                                        width: min(chip.preferred-width, min(320px, parent.width));
+                                        border-radius: 6px;
+                                        border-width: 1px;
+                                        border-color: Look.line-strong;
+                                        chip := HorizontalLayout {
+                                            padding-left: 11px;
+                                            padding-right: 11px;
+                                            spacing: 8px;
+                                            VerticalLayout { alignment: center; Image { width: 20px; height: 20px; source: block.tag; } }
+                                            Text { text: block.plain; color: Look.note; font-size: 14.67px; font-weight: 600; overflow: elide; vertical-alignment: center; }
+                                            Text { text: block.label; color: Look.text3; font-size: 12px; vertical-alignment: center; }
+                                        }
+                                    }
+                                }
+                                // A wide table is moved with a finger.
+                                if block.kind == 2: Flickable {
+                                    horizontal-stretch: 1;
+                                    height: table.preferred-height + 1px;
+                                    preferred-width: table.preferred-width + 2px;
+                                    content-width: max(self.width, table.preferred-width + 2px);
+                                    table := HorizontalLayout {
+                                        // Room for the line at the left.
+                                        x: 1px;
+                                        y: 1px;
+                                        width: self.preferred-width;
+                                        for stack[across] in block.columns: VerticalLayout {
+                                            for cell[down] in stack.cells: Rectangle {
+                                                property <bool> written: editing == i && cell-row == down && cell-column == across;
+                                                property <color> ink: cell.shade.alpha > 0 && Look.dark ? #1b1b1b : Look.note;
+                                                min-width: 60px;
+                                                height: cell.height;
+                                                background: cell.shade;
+                                                Rectangle { x: -1px; y: -1px; width: parent.width + 1px; height: parent.height + 1px; border-width: 1px; border-color: block.lines ? #a6a6a6 : transparent; }
+                                                if !written: TouchArea { enabled: cell.can; clicked => { root.edit-cell(i, down, across); } }
+                                                HorizontalLayout {
+                                                    padding-left: 6px;
+                                                    padding-right: 7px;
+                                                    if !written: Text {
+                                                        text: cell.text;
+                                                        color: ink;
+                                                        font-size: 14.67px;
+                                                        font-weight: cell.bold ? 600 : 400;
+                                                        vertical-alignment: center;
+                                                        horizontal-alignment: cell.align == 0 ? TextHorizontalAlignment.left : cell.align == 1 ? TextHorizontalAlignment.center : TextHorizontalAlignment.right;
+                                                    }
+                                                    if written: TextInput {
+                                                        property <int> wanted: root.focus-count;
+                                                        property <int> clips: root.clip-count;
+                                                        text: cell.text;
+                                                        color: ink;
+                                                        font-size: 14.67px;
+                                                        font-weight: cell.bold ? 600 : 400;
+                                                        vertical-alignment: center;
+                                                        horizontal-alignment: cell.align == 0 ? TextHorizontalAlignment.left : cell.align == 1 ? TextHorizontalAlignment.center : TextHorizontalAlignment.right;
+                                                        single-line: false;
+                                                        selection-background-color: Look.selection;
+                                                        init => {
+                                                            self.focus();
+                                                            self.set-selection-offsets(root.caret-from, root.caret);
+                                                        }
+                                                        changed wanted => {
+                                                            self.focus();
+                                                            self.set-selection-offsets(root.caret-from, root.caret);
+                                                        }
+                                                        changed clips => {
+                                                            if (root.clip-kind == "cut") { self.cut(); }
+                                                            if (root.clip-kind == "copy") { self.copy(); }
+                                                            if (root.clip-kind == "paste") { self.paste(); }
+                                                        }
+                                                        cursor-position-changed => {
+                                                            root.from = min(self.cursor-position-byte-offset, self.anchor-position-byte-offset);
+                                                            root.to = max(self.cursor-position-byte-offset, self.anchor-position-byte-offset);
+                                                            root.moved(i, root.from, root.to);
+                                                        }
+                                                        edited => { root.edited(i, self.text, self.cursor-position-byte-offset); }
+                                                    }
                                                 }
-                                                changed wanted => {
-                                                    self.focus();
-                                                    self.set-selection-offsets(root.caret-from, root.caret);
-                                                }
-                                                changed clips => {
-                                                    if (root.clip-kind == "cut") { self.cut(); }
-                                                    if (root.clip-kind == "copy") { self.copy(); }
-                                                    if (root.clip-kind == "paste") { self.paste(); }
-                                                }
-                                                cursor-position-changed => {
-                                                    root.from = min(self.cursor-position-byte-offset, self.anchor-position-byte-offset);
-                                                    root.to = max(self.cursor-position-byte-offset, self.anchor-position-byte-offset);
-                                                    root.moved(i, root.from, root.to);
-                                                }
-                                                edited => { root.edited(i, self.text, self.cursor-position-byte-offset); }
                                             }
                                         }
                                     }
                                 }
+                                if block.kind == 3: Text { text: block.plain; color: Look.text; font-size: 14px; wrap: word-wrap; horizontal-stretch: 1; }
+                            }
                             }
                         }
-                        if block.kind == 3: Text { text: block.plain; color: Look.text; font-size: 14px; wrap: word-wrap; horizontal-stretch: 1; }
+                        for stroke in ink: Rectangle { if !stroke.under: Stroke { ink: stroke; } }
+
+                        if over.lasso != "": Path {
+                            x: 0;
+                            y: 0;
+                            width: parent.width;
+                            height: parent.height;
+                            viewbox-width: self.width / 1px;
+                            viewbox-height: self.height / 1px;
+                            commands: over.lasso;
+                            stroke: Look.focus;
+                            stroke-width: 1px;
+                            stroke-dash-array: [4px, 3px];
+                            fill: Look.focus.with-alpha(0.08);
+                        }
+                        if over.making: Rectangle {
+                            x: 0;
+                            y: min(over.from, over.from + over.by);
+                            height: abs(over.by);
+                            background: Look.focus.with-alpha(0.1);
+                        }
+                        if over.making: Rectangle { x: 0; y: over.from; height: 2px; background: Look.focus; }
+                        if tool: TouchArea {
+                            pointer-event(event) => {
+                                if (event.kind == PointerEventKind.down) { root.drawing(0, self.mouse-x, self.mouse-y); }
+                                if (event.kind == PointerEventKind.up) { root.drawing(2, self.mouse-x, self.mouse-y); }
+                                if (event.kind == PointerEventKind.cancel) { root.drawing(3, 0, 0); }
+                            }
+                            moved => { root.drawing(1, self.mouse-x, self.mouse-y); }
+                        }
+                        if over.w > 0px: Rectangle {
+                            x: over.x;
+                            y: over.y;
+                            width: over.w;
+                            height: over.h;
+                            border-width: 1px;
+                            border-color: Look.focus;
+                        }
                     }
+                }
+
+                // What moves a note, over the scrolling, which would take the finger.
+                for note in notes: Rectangle {
+                    property <bool> shown: note.chosen || (editing >= note.first && editing < note.first + note.count);
+                    x: 0;
+                    y: 0;
+                    width: 0px;
+                    height: 0px;
+                    if shown: Handle {
+                        x: sheet.content-x + (note.x - 6px) * zoom;
+                        y: sheet.content-y + note.y * zoom - 14px;
+                        width: (note.wide + 12px) * zoom;
+                        height: 14px + 9px * zoom;
+                        ox: sheet.content-x;
+                        oy: sheet.content-y;
+                        zoom: root.zoom;
+                        down(x, y) => { root.grab(note.id, x, y); }
+                        drawing(what, x, y) => { root.drawing(what, x, y); }
+                    }
+                    if shown: Handle {
+                        x: sheet.content-x + (note.x + note.wide) * zoom;
+                        y: sheet.content-y + note.y * zoom + 9px * zoom;
+                        width: 24px;
+                        height: note.tall * zoom;
+                        ox: sheet.content-x;
+                        oy: sheet.content-y;
+                        zoom: root.zoom;
+                        down(x, y) => { root.grab-width(note.id, x, y); }
+                        drawing(what, x, y) => { root.drawing(what, x, y); }
+                    }
+                }
+                if over.w > 0px: Handle {
+                    x: sheet.content-x + over.x * zoom;
+                    y: sheet.content-y + over.y * zoom;
+                    width: over.w * zoom;
+                    height: over.h * zoom;
+                    ox: sheet.content-x;
+                    oy: sheet.content-y;
+                    zoom: root.zoom;
+                    down(x, y) => { root.grab(-1, x, y); }
+                    drawing(what, x, y) => { root.drawing(what, x, y); }
                 }
             }
         }

@@ -1,6 +1,7 @@
 //! Nebula Office Notes for phones: Rust and Slint over the same notes.
 
 mod art;
+mod draw;
 mod menu;
 mod page;
 
@@ -13,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use notes_core::colors;
+use notes_core::ink::{self, Kit, Tool as Kind};
 use notes_core::look::markdown;
 use notes_core::notes::{listed, now, read_json, text, Meta, Notes, Section, Sort};
 use notes_core::parts::{fold, page_text, snippet};
@@ -27,6 +29,7 @@ slint::include_modules!();
 const SAVE_AFTER: Duration = Duration::from_millis(700);
 const TRY_AGAIN: Duration = Duration::from_secs(5);
 
+const ZOOMS: [f32; 13] = [0.25, 0.5, 0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0];
 const RECENT: usize = 50;
 /// What this app remembers, beside the notes.
 const PREFS: &str = "native.json";
@@ -59,6 +62,7 @@ struct State {
     marker: &'static str,
     letters: &'static str,
     menu: String,
+    kit: Kit,
 }
 
 type Shared = Rc<RefCell<State>>;
@@ -78,6 +82,20 @@ fn update<T: Clone + PartialEq + 'static>(old: &ModelRc<T>, new: Vec<T>) -> Opti
         }
     }
     None
+}
+
+/// Makes a model hold these rows, leaving alone those that are the same.
+fn fill<T: Clone + PartialEq + 'static>(model: &VecModel<T>, rows: Vec<T>) {
+    while model.row_count() > rows.len() {
+        model.remove(model.row_count() - 1);
+    }
+    for (i, row) in rows.into_iter().enumerate() {
+        match model.row_data(i) {
+            None => model.push(row),
+            Some(old) if old != row => model.set_row_data(i, row),
+            Some(_) => {}
+        }
+    }
 }
 
 fn titled(title: &str) -> SharedString {
@@ -183,6 +201,9 @@ impl State {
             marker: self.marker,
             letters: self.letters,
             now,
+            kit: &self.kit,
+            selected: self.page.as_ref().is_some_and(|p| p.has_selected().1),
+            undo: self.page.as_ref().map_or((false, false), Page::can_undo),
             table: usize::try_from(ui.get_editing()).ok().and_then(|block| self.page.as_ref()?.table(block)),
             paper: self.page.as_ref().and_then(|p| p.value["color"].as_str()),
             screen: ui.get_screen(),
@@ -257,7 +278,8 @@ impl State {
             self.section = section;
         }
         let created = text(&value, "created").to_owned();
-        let page = Page::new(value, &self.root, self.dark, &ui);
+        let mut page = Page::new(value, &self.root, self.dark, &ui);
+        page.kit = self.kit.clone();
         ui.set_page(id.into());
         ui.set_page_title(page.title().into());
         ui.set_day(notes_core::dates::long(&created).into());
@@ -265,9 +287,13 @@ impl State {
         ui.set_renaming(false);
         ui.set_editing(-1);
         ui.set_blocks(page.blocks());
+        ui.set_notes(page.notes());
+        ui.set_ink(page.ink());
+        ui.invoke_show_top();
         ui.set_screen(2);
         self.page = Some(page);
         self.show_paper();
+        self.measure();
         self.show_tools();
     }
 
@@ -286,8 +312,78 @@ impl State {
     }
 
     fn remember(&self) {
-        let prefs = json!({ "theme": self.theme, "ribbon": true });
+        let prefs = json!({ "theme": self.theme, "ribbon": true, "inkToShape": self.kit.to_shape });
         self.told("Could not save the settings", self.notes.files.write(PREFS, prefs.to_string().as_bytes()));
+    }
+
+    /// How big the paper is, and what the tools show over it.
+    fn measure(&self) {
+        let (Some(ui), Some(page)) = (self.ui(), &self.page) else { return };
+        let (wide, tall) = page.extent((ui.get_paper_width().into(), ui.get_paper_height().into()));
+        ui.set_wide(wide as f32);
+        ui.set_tall(tall as f32);
+        ui.set_over(page.over());
+        ui.set_tool(self.kit.tool != Kind::Type);
+    }
+
+    /// Takes the tools as they are now to the page.
+    fn take_up(&mut self) {
+        let kit = self.kit.clone();
+        if let Some(page) = &mut self.page {
+            if !matches!(kit.tool, Kind::Type | Kind::Lasso) {
+                page.clear_selection();
+            }
+            page.kit = kit;
+        }
+        if let Some(ui) = self.ui().filter(|_| self.kit.tool != Kind::Type) {
+            ui.set_editing(-1);
+            if let Some(page) = &mut self.page {
+                page.leave_empty(None);
+            }
+        }
+        self.measure();
+        self.show_tools();
+    }
+
+    /// Changes the ink selected, or takes the pen when there is none. True
+    /// if the page changed.
+    fn set_pen(&mut self, color: Option<&str>, width: Option<f64>, highlighter: Option<bool>) -> bool {
+        let chosen = self.page.as_mut().filter(|p| p.has_selected().0);
+        let changed = chosen.is_some();
+        if let Some(page) = chosen {
+            page.restyle(color, width, highlighter);
+        } else {
+            self.kit.tool = Kind::Pen;
+        }
+        self.take_up();
+        changed
+    }
+
+    /// Goes on writing there, and takes away a note left empty elsewhere.
+    fn write_at(&mut self, spot: Option<Spot>) {
+        let (Some(spot), Some(page)) = (spot, &mut self.page) else { return };
+        if page.has_selected().1 {
+            page.clear_selection();
+        }
+        let block = spot.block - page.leave_empty(Some(spot.block));
+        let spot = Spot { block, ..spot };
+        self.at = spot.caret..spot.caret;
+        self.focus(spot);
+        self.measure();
+        self.show_tools();
+    }
+
+    fn step(&mut self, back: bool) -> bool {
+        let Some(ui) = self.ui() else { return false };
+        ui.set_editing(-1);
+        let done = self.page.as_mut().is_some_and(|p| p.step(back));
+        if let Some(page) = &self.page {
+            ui.set_page_title(page.title().into());
+        }
+        self.show_paper();
+        self.measure();
+        self.show_tools();
+        done
     }
 
     /// The paragraph to write in, with its caret.
@@ -331,6 +427,8 @@ impl State {
         if ui.get_screen() == 2 {
             ui.set_editing(-1);
             ui.set_blocks(ModelRc::default());
+            ui.set_notes(ModelRc::default());
+            ui.set_ink(ModelRc::default());
             self.page = None;
         }
         ui.set_screen(screen);
@@ -429,9 +527,93 @@ fn command(state: &Shared, id: &str) -> bool {
         }
         "table" => {
             let block = usize::try_from(ui.get_editing()).ok();
-            let spot = block.and_then(|block| s.page.as_mut()?.change(block, value));
+            let spot = block.and_then(|block| {
+                let page = s.page.as_mut()?;
+                page.remember(None);
+                let spot = page.change(block, value);
+                if spot.is_none() {
+                    page.forget();
+                }
+                spot
+            });
             drop(s);
             go_on(state, spot);
+        }
+        "undo" | "redo" => {
+            let done = s.step(what == "undo");
+            drop(s);
+            if done {
+                edited(state);
+            }
+        }
+        "tool" => {
+            s.kit.tool = match value {
+                "lasso" => Kind::Lasso,
+                "space" => Kind::Space,
+                "eraser" => Kind::Eraser,
+                _ => Kind::Type,
+            };
+            s.take_up();
+        }
+        "shape" => {
+            if let Some((shape, _)) = ink::SHAPES.iter().find(|x| x.0 == value) {
+                (s.kit.tool, s.kit.shape) = (Kind::Shape, shape);
+                s.take_up();
+            }
+        }
+        "pen" | "pen-width" | "pen-kind" => {
+            let changed = match what {
+                "pen" => {
+                    s.kit.take(value.parse::<usize>().unwrap_or(0).min(ink::PENS.len() - 1));
+                    let kit = s.kit.clone();
+                    s.set_pen(Some(&kit.color), Some(kit.width), Some(kit.highlighter))
+                }
+                "pen-width" => {
+                    let width = value.parse().unwrap_or(2.5);
+                    (s.kit.pen, s.kit.width) = (None, width);
+                    s.set_pen(None, Some(width), None)
+                }
+                _ => {
+                    let marker = !s.kit.highlighter;
+                    (s.kit.pen, s.kit.highlighter) = (None, marker);
+                    s.set_pen(None, None, Some(marker))
+                }
+            };
+            drop(s);
+            if changed {
+                edited(state);
+            }
+        }
+        "to-shape" => {
+            s.kit.to_shape = !s.kit.to_shape;
+            if s.kit.to_shape {
+                s.kit.tool = Kind::Pen;
+            }
+            s.take_up();
+            s.remember();
+        }
+        "delete-ink" => {
+            ui.set_editing(-1);
+            if let Some(page) = s.page.as_mut().filter(|p| p.has_selected().1) {
+                page.delete_selected();
+                s.measure();
+                s.show_tools();
+                drop(s);
+                edited(state);
+            }
+        }
+        "zoom" => {
+            let now = ui.get_zoom();
+            let to = match value {
+                "in" => ZOOMS.into_iter().find(|z| *z > now + 0.001),
+                "out" => ZOOMS.into_iter().rev().find(|z| *z < now - 0.001),
+                "fit" => s.page.as_ref().map(|p| (ui.get_paper_width() as f64 / p.right()).clamp(0.25, 2.0) as f32),
+                _ => Some(1.0),
+            };
+            drop(s);
+            if let Some(to) = to {
+                ui.invoke_zoom_to(to, ui.get_paper_width() / 2.0, ui.get_paper_height() / 2.0);
+            }
         }
         "no-paper" => set_paper(s, state, Value::Null),
         _ => return false,
@@ -452,6 +634,7 @@ fn go_on(state: &Shared, spot: Option<Spot>) {
 
 fn set_paper(mut s: std::cell::RefMut<State>, state: &Shared, color: Value) {
     if let Some(page) = &mut s.page {
+        page.remember(None);
         page.value["color"] = color;
         s.show_paper();
         drop(s);
@@ -470,7 +653,14 @@ fn format(state: &Shared, command: &str, range: Range<usize>) {
         "dateTime" => format!("write:{} {}", notes_core::dates::short(&now()), notes_core::dates::time(&now())),
         other => other.to_owned(),
     };
-    let spot = s.page.as_mut().and_then(|p| p.format(block, &command, range));
+    let spot = s.page.as_mut().and_then(|p| {
+        p.remember(None);
+        let spot = p.format(block, &command, range);
+        if spot.is_none() {
+            p.forget();
+        }
+        spot
+    });
     if let Some(spot) = spot {
         s.at = spot.from..spot.caret;
         s.focus(spot);
@@ -580,6 +770,7 @@ pub fn run(root: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
         marker: "#fff176",
         letters: "#c00000",
         menu: String::new(),
+        kit: Kit { to_shape: prefs["inkToShape"] == true, ..Kit::default() },
     }));
     state.borrow_mut().show_all();
 
@@ -699,6 +890,7 @@ pub fn run(root: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
                         Some(block) => (block, to as usize),
                         None => p.end().map(|s| (s.block, s.caret))?,
                     };
+                    p.remember(None);
                     p.insert_table(block, byte, size)
                 });
                 if let Some(ui) = state.ui().filter(|_| spot.is_some()) {
@@ -711,9 +903,23 @@ pub fn run(root: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
             "tableShading" => {
                 let color = colors::MARKERS.iter().chain(&menu::SHADES).nth(i).copied().unwrap_or_default();
                 let block = state.ui().and_then(|ui| usize::try_from(ui.get_editing()).ok());
-                let spot = block.and_then(|block| state.page.as_mut()?.change(block, &format!("shade:{color}")));
+                let spot = block.and_then(|block| {
+                    let page = state.page.as_mut()?;
+                    page.remember(None);
+                    page.change(block, &format!("shade:{color}"))
+                });
                 drop(state);
                 return go_on(&s, spot);
+            }
+            "penSettings" => {
+                let color = ink::COLORS[i];
+                (state.kit.pen, state.kit.color) = (None, color.into());
+                let changed = state.set_pen(Some(color), None, None);
+                drop(state);
+                if changed {
+                    edited(&s);
+                }
+                return;
             }
             "paper" => return set_paper(state, &s, json!(colors::PAPERS[i].id)),
             "markers" => state.marker = colors::MARKERS[i],
@@ -744,6 +950,7 @@ pub fn run(root: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     let s = state.clone();
     ui.on_title_edited(move |title| {
         if let Some(page) = &mut s.borrow_mut().page {
+            page.remember(Some(usize::MAX));
             page.set_title(&title);
         }
         edited(&s);
@@ -751,26 +958,21 @@ pub fn run(root: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     let s = state.clone();
     ui.on_edit(move |block, caret| {
         let mut s = s.borrow_mut();
-        let spot = s.page.as_mut().and_then(|p| if block < 0 { p.end() } else { Some(p.edit(block as usize, usize::try_from(caret).ok())) });
-        if let Some(spot) = spot {
-            s.at = spot.caret..spot.caret;
-            s.focus(spot);
-            s.show_tools();
-        }
+        let spot = s.page.as_mut().map(|p| p.edit(block as usize, usize::try_from(caret).ok()));
+        s.write_at(spot);
     });
     let s = state.clone();
     ui.on_edit_cell(move |block, row, column| {
         let mut s = s.borrow_mut();
         let spot = s.page.as_mut().and_then(|p| p.enter(block as usize, (row as usize, column as usize)));
-        if let Some(spot) = spot {
-            s.at = spot.caret..spot.caret;
-            s.focus(spot);
-            s.show_tools();
-        }
+        s.write_at(spot);
     });
     let s = state.clone();
     ui.on_edited(move |block, text, caret| {
-        let spot = s.borrow_mut().page.as_mut().and_then(|p| p.rewrite(block as usize, &text, caret as usize));
+        let spot = s.borrow_mut().page.as_mut().and_then(|p| {
+            p.remember(Some(block as usize));
+            p.rewrite(block as usize, &text, caret as usize)
+        });
         if let Some(spot) = spot {
             s.borrow().focus(spot);
         }
@@ -778,7 +980,10 @@ pub fn run(root: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     });
     let s = state.clone();
     ui.on_join(move |block| {
-        let spot = s.borrow_mut().page.as_mut().and_then(|p| p.join(block as usize));
+        let spot = s.borrow_mut().page.as_mut().and_then(|p| {
+            p.remember(None);
+            p.join(block as usize)
+        });
         if let Some(spot) = spot {
             s.borrow().focus(spot);
             edited(&s);
@@ -786,9 +991,97 @@ pub fn run(root: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     });
     let s = state.clone();
     ui.on_tick(move |block| {
-        let ticked = s.borrow_mut().page.as_mut().is_some_and(|p| p.tick(block as usize));
+        let ticked = s.borrow_mut().page.as_mut().is_some_and(|p| {
+            p.remember(None);
+            p.tick(block as usize)
+        });
         if ticked {
             edited(&s);
+        }
+    });
+    let s = state.clone();
+    ui.on_title_done(move || {
+        let mut s = s.borrow_mut();
+        let spot = s.page.as_mut().and_then(Page::first);
+        s.write_at(spot);
+    });
+    let s = state.clone();
+    ui.on_touched(move |x, y| {
+        let mut s = s.borrow_mut();
+        let Some(page) = &mut s.page else { return };
+        let at = (x.into(), y.into());
+        if page.pick(at) {
+            if let Some(ui) = s.ui() {
+                ui.set_editing(-1);
+            }
+            s.measure();
+            s.show_tools();
+            return;
+        }
+        let spot = page.add_note(at.0, at.1);
+        s.write_at(spot);
+    });
+    let s = state.clone();
+    ui.on_drawing(move |what, x, y| {
+        let mut state = s.borrow_mut();
+        let tool = state.kit.tool;
+        let at = (x.into(), y.into());
+        let Some(page) = &mut state.page else { return };
+        let changed = match what {
+            0 => {
+                page.start(tool, at);
+                false
+            }
+            1 => {
+                page.hold(at);
+                false
+            }
+            2 => page.release(),
+            _ => {
+                page.abandon();
+                false
+            }
+        };
+        state.measure();
+        if what > 1 {
+            state.show_tools();
+        }
+        drop(state);
+        if changed {
+            edited(&s);
+        }
+    });
+    let s = state.clone();
+    ui.on_grab(move |note, x, y| {
+        let mut s = s.borrow_mut();
+        if let Some(page) = &mut s.page {
+            page.grab(usize::try_from(note).ok(), (x.into(), y.into()));
+        }
+        s.show_tools();
+    });
+    let s = state.clone();
+    ui.on_grab_width(move |note, x, y| {
+        if let Some(page) = &mut s.borrow_mut().page {
+            page.grab_width(note as usize, (x.into(), y.into()));
+        }
+    });
+    let s = state.clone();
+    ui.on_sized(move |note, w, h| {
+        // It may be told while the page is being changed.
+        let again = s.clone();
+        Timer::single_shot(Duration::ZERO, move || {
+            let mut s = again.borrow_mut();
+            if let Some(page) = &mut s.page {
+                page.sizes.insert(note as usize, (w.into(), h.into()));
+                page.show_notes();
+                s.measure();
+            }
+        });
+    });
+    let s = state.clone();
+    ui.on_resized(move || {
+        if let Ok(s) = s.try_borrow() {
+            s.measure();
         }
     });
     if let Some((x, y)) = notes_core::window_place() {
