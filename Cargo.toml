@@ -1,5 +1,6 @@
 [workspace]
 members = ["src-tauri", "crates/nebula-storage"]
+exclude = ["native"]
 resolver = "2"
 
 [workspace.package]

@@ -1,0 +1,78 @@
+{
+ "toMarkdown": [
+  [
+   "<h1>Uno</h1><p>a <b>b</b> <i>c</i> <s>d</s> <code>e*</code> <a href=\"https://x.y/a b\">f</a></p>",
+   "# Uno\n\na **b** *c* ~~d~~ `e*` [f](<https://x.y/a b>)"
+  ],
+  [
+   "<p>a<br>b</p><p><br></p><p>* x_y [z]</p><p>- no</p><p>3. no</p><p># no</p><p>&gt; no</p>",
+   "a  \nb\n\n\\* x\\_y \\[z\\]\n\n\\- no\n\n3\\. no\n\n\\# no\n\n\\> no"
+  ],
+  [
+   "<p><span class=\"nt-tag\" data-tag=\"todo\" data-done=\"false\" contenteditable=\"false\"></span>hacer</p><p><span class=\"nt-tag\" data-tag=\"todo\" data-done=\"true\" contenteditable=\"false\"></span>hecho</p><p><span class=\"nt-tag\" data-tag=\"idea\" contenteditable=\"false\"></span>idea</p>",
+   "- [ ] hacer\n\n- [x] hecho\n\n(Idea) idea"
+  ],
+  [
+   "<ul><li>a<ul><li>b</li></ul></li><li><span class=\"nt-tag\" data-tag=\"todo\" data-done=\"true\" contenteditable=\"false\"></span>c</li></ul><ol start=\"3\"><li><p>x</p></li><li>y</li></ol><ul><li>m</li><ul><li>n</li></ul></ul>",
+   "- a\n  - b\n- [x] c\n\n3. x\n4. y\n\n- m\n  - n"
+  ],
+  [
+   "<blockquote><p>a</p><p>b</p></blockquote><pre>x\n``` y\n</pre><hr>",
+   "> a\n> \n> b\n\n````\nx\n``` y\n````\n\n---"
+  ],
+  [
+   "<table><tbody><tr><th>A</th><th>B|C</th></tr><tr><td><b>1</b></td></tr></tbody></table>",
+   "| A | B\\|C |\n| --- | --- |\n| **1** |  |"
+  ],
+  [
+   "<p><span style=\"font-weight: 700\">a</span><span style=\"font-style: italic\">b</span><span style=\"text-decoration: line-through\">c</span></p>",
+   "**a***b*~~c~~"
+  ],
+  [
+   "<p><img data-asset=\"a1.png\" alt=\"Una [foto]\"> <span class=\"nt-file\" data-asset=\"a2.pdf\" data-name=\"Plan.pdf\"></span> <span class=\"nt-math\" data-tex=\"x^2\"></span></p>",
+   "![Una \\[foto\\]]() [Plan.pdf] $x^2$"
+  ],
+  [
+   "<div>a<ul><li>b</li></ul>c</div>texto <b>suelto</b>",
+   "a\n\n- b\n\nc\n\ntexto **suelto**"
+  ]
+ ],
+ "toHtml": [
+  [
+   "# Uno\n\nDos **tres** *cuatro* ~~cinco~~ `se**is` \\*siete\\*\nocho  \nnueve",
+   "<h1>Uno</h1><p>Dos <b>tres</b> <i>cuatro</i> <s>cinco</s> <code>se**is</code> *siete*<br>ocho<br>nueve</p>"
+  ],
+  [
+   "- a\n  - b\n- c\n\n1. x\n2. y\n\n4. z",
+   "<ul><li>a<ul><li>b</li></ul></li><li>c</li></ul><ol><li>x</li><li>y</li></ol><ol start=\"4\"><li>z</li></ol>"
+  ],
+  [
+   "- [ ] hacer\n- [x] hecho\n\n* a\n* [ ] b",
+   "<p><span class=\"nt-tag\" data-tag=\"todo\" data-done=\"false\" contenteditable=\"false\"></span>hacer</p><p><span class=\"nt-tag\" data-tag=\"todo\" data-done=\"true\" contenteditable=\"false\"></span>hecho</p><ul><li>a</li><li><span class=\"nt-tag\" data-tag=\"todo\" data-done=\"false\" contenteditable=\"false\"></span>b</li></ul>"
+  ],
+  [
+   "> a\n> - b\n\n```\nx < y\n```\n\n---\n***",
+   "<blockquote><p>a</p><ul><li>b</li></ul></blockquote><pre>x &lt; y</pre><hr><hr>"
+  ],
+  [
+   "| A | B\\|C |\n|---|:---|\n| **1** | 2 |\n\nfin",
+   "<table><tbody><tr><th>A</th><th>B|C</th></tr><tr><td><b>1</b></td><td>2</td></tr></tbody></table><p>fin</p>"
+  ],
+  [
+   "[a](https://x.y/M_(b)_c) ![f](<https://x.y/a b.png>) [b](javascript:x) __init__ _i_ a_b_c",
+   "<p><a href=\"https://x.y/M_(b)_c\" target=\"_blank\" rel=\"noopener noreferrer\">a</a> <img alt=\"f\" src=\"https://x.y/a b.png\"> <a>b</a> <b>init</b> <i>i</i> a_b_c</p>"
+  ],
+  [
+   "**a *b* c** 2 * 3 * 4 **x y",
+   "<p><b>a <i>b</i> c</b> 2 * 3 * 4 **x y</p>"
+  ],
+  [
+   "a & b < c \"d\" &amp;",
+   "<p>a &amp; b &lt; c \"d\" &amp;amp;</p>"
+  ],
+  [
+   "# \n#no\n1) a\n- b\n\ttab",
+   "<h1></h1><p>#no</p><ol><li>a</li></ol><ul><li>b</li></ul><p>\ttab</p>"
+  ]
+ ]
+}

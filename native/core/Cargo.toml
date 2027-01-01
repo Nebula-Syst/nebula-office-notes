@@ -1,0 +1,22 @@
+[package]
+name = "notes-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+aes-gcm = "0.10"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "unstable-locales"] }
+getrandom = "0.3"
+image.workspace = true
+katex-native = "0.1"
+nebula-storage.workspace = true
+pbkdf2 = "0.12"
+serde_json.workspace = true
+sha2 = "0.10"
+sys-locale = "0.3"
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
+ttf-parser = "0.25"
+unicode-normalization = "0.1"

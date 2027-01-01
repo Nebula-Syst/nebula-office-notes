@@ -33,5 +33,13 @@ jobs:
       - run: npm run build
       - run: cargo test --workspace --locked
 
+  # The apps without a browser, still a trial: tested, not published.
+  native:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo test --workspace --locked
+        working-directory: native
+
   mobile:
     uses: ./.github/workflows/mobile.yml
