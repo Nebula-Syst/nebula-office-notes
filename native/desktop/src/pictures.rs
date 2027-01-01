@@ -38,7 +38,7 @@ impl Pictures {
         if let Some(known) = self.all.get(asset) {
             return known.size;
         }
-        let size = assets::path(&self.root, asset).and_then(|p| assets::measure(&p)).map(|(w, h)| (w as f32, h as f32));
+        let size = assets::measure(&self.root, asset).map(|(w, h)| (w as f32, h as f32));
         self.all.insert(asset.into(), Picture { size, ..Default::default() });
         size
     }
@@ -55,9 +55,10 @@ impl Pictures {
             return;
         }
         picture.wanted = width;
-        let (Some(path), asset) = (assets::path(&self.root, asset), asset.to_owned()) else { return };
+        let (root, asset) = (self.root.clone(), asset.to_owned());
+        let name = asset.clone();
         let read = cx.background_executor().spawn(async move {
-            let mut pixels = assets::read(&path, width)?;
+            let mut pixels = assets::read(&root, &name, width)?;
             // The graphics card takes blue first.
             pixels.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
             Some(Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])))

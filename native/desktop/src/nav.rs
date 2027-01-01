@@ -4,6 +4,7 @@ use gpui::{div, prelude::*, px, uniform_list, AnyElement, ClickEvent, Context, D
 
 use crate::editor::color;
 use crate::menu::{Act, View};
+use crate::organize::{Dragged, Ghost, Mark};
 use crate::ribbon::tip;
 use crate::theme::Theme;
 use crate::{icons, Hit, Named, Shell};
@@ -122,6 +123,54 @@ impl Shell {
             }))
     }
 
+    /// A row that can be dragged, and where others can be left. `group` is set
+    /// in those of the sections.
+    fn movable(&self, row: Stateful<Div>, id: String, group: Option<bool>, name: String, theme: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
+        let page = group.is_none();
+        let mark = self.drop.as_ref().filter(|d| d.0 == id && cx.has_active_drag()).map(|d| d.1);
+        let indent = if page { 14. + f32::from(self.drop_level) * 16. } else { 8. };
+        let line = |d: Div| div().absolute().left(px(indent)).right(px(8.)).h(px(2.)).bg(theme.accent).child(d);
+        let (over, right) = (id.clone(), id.clone());
+        let row = row.relative().when(mark == Some(Mark::Into), |d| d.bg(theme.accent_soft)).on_mouse_down(
+            gpui::MouseButton::Right,
+            cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                this.context(Some(right.clone()), event.position, cx);
+            }),
+        );
+        let row = match mark {
+            Some(Mark::Before) => row.child(line(div()).top_0()),
+            Some(Mark::After) => row.child(line(div()).bottom_0()),
+            _ => row,
+        };
+        if page && self.sort != notes_core::notes::Sort::Manual {
+            return row;
+        }
+        row.on_drag(Dragged { id, page, name }, |dragged, _, _, cx| cx.new(|_| Ghost(dragged.name.clone())))
+            .on_drag_move(cx.listener(move |this, event: &gpui::DragMoveEvent<Dragged>, _, cx| {
+                if !event.bounds.contains(&event.event.position) {
+                    return;
+                }
+                let at = (event.event.position - event.bounds.origin, event.bounds.size.height);
+                let part = at.0.y / at.1;
+                let of_page = event.drag(cx).page;
+                let mark = match group {
+                    Some(false) if of_page => Mark::Into,
+                    Some(true) if !of_page && part > 0.25 && part < 0.75 => Mark::Into,
+                    _ if of_page != page => return,
+                    _ if part < 0.5 => Mark::Before,
+                    _ => Mark::After,
+                };
+                let level = (((f32::from(at.0.x) - 14.) / 16.).round()).clamp(0., 2.) as u8;
+                let new = Some((over.clone(), mark));
+                if this.drop != new || this.drop_level != level {
+                    (this.drop, this.drop_level) = (new, level);
+                    cx.notify();
+                }
+            }))
+            .on_drop(cx.listener(|this, dragged: &Dragged, window, cx| this.dropped(dragged, window, cx)))
+    }
+
     pub fn sections(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let notebook = self.notebook();
         let book = self.notes.notebooks().into_iter().nth(notebook);
@@ -161,21 +210,27 @@ impl Shell {
                 .pl(px(12. + f32::from(section.depth) * 14.))
                 .pr(px(8.))
                 .when(i == self.section, |d| d.bg(theme.selected))
-                .when(i != self.section, |d| d.hover(|s| s.bg(theme.hover)));
+                .when(i != self.section, |d| d.hover(|s| s.bg(theme.hover)))
+                .when(group.is_some() && self.row.as_ref() == Some(&section.id), |d| d.bg(theme.hover));
+            let row = self.movable(row, section.id.clone(), Some(group.is_some()), section.name.clone(), theme, cx);
             let row = match group {
                 Some(folded) => row.child(self.twisty(folded, section.id.clone(), theme, cx)).child(icons::glyph("sectionGroup", 16., theme.text3, theme, cx)),
                 None => row.child(div().flex_none().w(px(6.)).h(px(22.)).ml(px(-4.)).rounded(px(3.)).bg(color(colors::section(&section.color, theme.dark)).unwrap_or(theme.text3))),
             };
-            rows.push(row.child(self.label(&what, section.name.clone().into(), false, theme)).when(section.locked, |d| d.child(icons::glyph("lock", 14., theme.text3, theme, cx))).on_click(cx.listener(
+            rows.push(row.child(self.label(&what, section.name.clone().into(), false, theme)).when(section.protected, |d| d.child(icons::glyph(if section.locked { "lock" } else { "unlock" }, 14., theme.text3, theme, cx))).on_click(cx.listener(
                 move |this, event: &ClickEvent, window, cx| {
                     if event.click_count() > 1 {
                         this.rename(what.clone(), &old, window, cx);
-                    } else if group.is_some() {
+                        return;
+                    }
+                    window.focus(&this.focus.clone(), cx);
+                    if group.is_some() {
                         let folded = this.notes.fold(&id);
                         this.told("Could not fold it", folded, cx);
                     } else {
-                        this.select(i, window, cx);
+                        this.choose(i, window, cx);
                     }
+                    this.row = Some(id.clone());
                 },
             )));
         }
@@ -207,7 +262,9 @@ impl Shell {
                     let (title, dim) = untitled(&page.title);
                     let (id, old) = (page.id.clone(), page.title.clone());
                     let chosen = current.as_deref() == Some(&id);
-                    rows.push(
+                    let name = title.to_string();
+                    let (row_id, aimed) = (id.clone(), id.clone());
+                    let row = this.movable(
                         div()
                             .id(at)
                             .h(px(ROW))
@@ -222,12 +279,20 @@ impl Shell {
                             .when(parent, |d| d.child(this.twisty(page.collapsed, id.clone(), &theme, cx).mr(px(-2.))))
                             .child(this.label(&Named::Page(id.clone()), title, dim, &theme))
                             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                                window.focus(&this.focus.clone(), cx);
                                 this.open(&id, window, cx);
+                                this.row = Some(aimed.clone());
                                 if event.click_count() > 1 {
                                     this.rename(Named::Page(id.clone()), &old, window, cx);
                                 }
                             })),
+                        row_id,
+                        None,
+                        name,
+                        &theme,
+                        cx,
                     );
+                    rows.push(row);
                 }
                 rows
             }),

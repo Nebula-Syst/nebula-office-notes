@@ -63,6 +63,8 @@ pub enum Select {
 pub struct Page {
     pub value: Value,
     pub title: Entity<Editor>,
+    /// The protected section it is in, whose files are encrypted.
+    pub guard: Option<String>,
     outlines: Vec<Outline>,
     pictures: Entity<Pictures>,
     scroll: ScrollHandle,
@@ -155,6 +157,7 @@ impl Page {
         let mut page = Self {
             value,
             title,
+            guard: None,
             outlines: Vec::new(),
             pictures,
             scroll: ScrollHandle::new(),
@@ -239,7 +242,8 @@ impl Page {
             editor::Event::Files(files) => this.import(files.clone(), false, window, cx),
             editor::Event::Picture(bytes, ext) => {
                 let (bytes, name) = (bytes.clone(), format!("picture.{ext}"));
-                this.keep(move |root| vec![assets::add(root, &name, &bytes)], window, cx);
+                let guard = this.guard.clone();
+                this.keep(move |root| vec![assets::add(root, guard.as_deref(), &name, &bytes)], window, cx);
             }
             editor::Event::Open(asset, name) => this.open_file(asset, name, cx),
             _ => {}
@@ -520,7 +524,8 @@ impl Page {
 
     /// Puts files at the caret: pictures are seen, unless they are to be attached.
     pub fn import(&mut self, files: Vec<PathBuf>, attach: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.keep(move |root| files.iter().map(|f| assets::import(root, f, attach)).collect(), window, cx);
+        let guard = self.guard.clone();
+        self.keep(move |root| files.iter().map(|f| assets::import(root, guard.as_deref(), f, attach)).collect(), window, cx);
     }
 
     /// Writes files beside the notes, away from the screen's thread, and then

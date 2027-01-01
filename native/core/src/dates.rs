@@ -47,6 +47,12 @@ pub fn short(iso: &str) -> String {
     local(iso).map_or_else(String::new, |d| d.format(form).to_string())
 }
 
+/// "1 ene 2027, 11:28", when something was kept.
+pub fn when(iso: &str) -> String {
+    let form = if locale() == Locale::en_US { "%b %-d, %Y" } else { "%-d %b %Y" };
+    local(iso).map_or_else(String::new, |d| format!("{}, {}", d.format_localized(form, locale()), time_in(&d, locale())))
+}
+
 /// For lists: the time today, a weekday this week, or else the day.
 pub fn relative(iso: &str) -> String {
     let (Some(date), now) = (local(iso), Local::now()) else { return String::new() };

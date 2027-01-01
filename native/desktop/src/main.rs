@@ -3,17 +3,22 @@
 
 #[macro_use]
 mod editor;
+mod dialog;
 mod history;
 mod icons;
 mod menu;
 mod nav;
+mod organize;
 mod page;
+mod panes;
 mod pictures;
 mod ribbon;
 mod theme;
 
+use std::cell::RefCell;
 use std::ops::Range;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{actions, div, point, prelude::*, px, size, App, Bounds, ClipboardItem, Context, Entity, FocusHandle, Focusable, KeyBinding, PathPromptOptions, Task, TitlebarOptions, Window, WindowBounds, WindowOptions};
@@ -21,11 +26,11 @@ use serde_json::{json, Value};
 
 use editor::Editor;
 use menu::{Act, View};
-use notes_core::notes::{now, read_json, Notes, Sort};
+use notes_core::notes::{now, read_json, read_page, Notes, Sort};
 use page::{Kit, Page, Tool};
 use theme::Theme;
 
-actions!(shell, [NewPage, SaveNow, FullPage, FindNotes, CloseMenu]);
+actions!(shell, [NewSubpage, NewSection, MakeSubpage, PromoteSubpage, LockAll, NextPage, PreviousPage, NewPage, SaveNow, FullPage, FindNotes, CloseMenu]);
 
 const SAVE_AFTER: Duration = Duration::from_millis(700);
 const TRY_AGAIN: Duration = Duration::from_secs(5);
@@ -57,6 +62,8 @@ struct Shell {
     notes: Notes,
     section: usize,
     page: Option<Entity<Page>>,
+    /// The page on screen, or that could not be opened.
+    current: Option<String>,
     dirty: bool,
     error: Option<String>,
     focus: FocusHandle,
@@ -69,6 +76,31 @@ struct Shell {
     tab: usize,
     sort: Sort,
     kit: Kit,
+    prefs: Value,
+    dialogs: Vec<dialog::Dialog>,
+    /// What had the keyboard before the dialogs.
+    back: Option<FocusHandle>,
+    toasts: Vec<dialog::Toast>,
+    said: usize,
+    /// What a menu or a key of the panes acts on; the page on screen if none.
+    target: Option<String>,
+    /// The row clicked last.
+    row: Option<String>,
+    menu_at: gpui::Point<gpui::Pixels>,
+    /// The menus open beside the menu, by the row they are of, and where.
+    sub: Vec<usize>,
+    subs: Rc<RefCell<Vec<Bounds<gpui::Pixels>>>>,
+    /// The row something is dragged over.
+    drop: Option<(String, organize::Mark)>,
+    drop_level: u8,
+    extra: Option<panes::Extra>,
+    list: panes::TagList,
+    tagged: Vec<panes::Found>,
+    finding: Task<()>,
+    /// When each version of the page is from, and its text.
+    versions: Vec<(String, String)>,
+    used: Instant,
+    locking: Task<()>,
     /// The last colors used.
     marker: &'static str,
     letters: &'static str,
@@ -125,6 +157,7 @@ impl Shell {
         cx.observe_window_appearance(window, |_, _, cx| cx.notify()).detach();
         cx.on_app_quit(|this, cx| {
             this.save(cx);
+            this.remember(cx);
             async {}
         })
         .detach();
@@ -137,6 +170,7 @@ impl Shell {
             notes,
             section: first,
             page: None,
+            current: None,
             dirty: false,
             error: None,
             focus: cx.focus_handle(),
@@ -146,8 +180,27 @@ impl Shell {
             full: false,
             ribbon: prefs["ribbon"] != false,
             tab: 0,
-            sort: Sort::Manual,
+            sort: [Sort::Manual, Sort::Created, Sort::Modified, Sort::Name][prefs["sort"].as_u64().unwrap_or(0).min(3) as usize],
             kit: Kit { to_shape: prefs["inkToShape"] == true, ..Kit::default() },
+            prefs,
+            dialogs: Vec::new(),
+            back: None,
+            toasts: Vec::new(),
+            said: 0,
+            target: None,
+            row: None,
+            menu_at: Default::default(),
+            sub: Vec::new(),
+            subs: Rc::default(),
+            drop: None,
+            drop_level: 0,
+            extra: None,
+            list: panes::TagList { group: 0, scope: 2, open: false },
+            tagged: Vec::new(),
+            finding: Task::ready(()),
+            versions: Vec::new(),
+            used: Instant::now(),
+            locking: Task::ready(()),
             marker: "#fff176",
             letters: "#c00000",
             menu: None,
@@ -162,7 +215,10 @@ impl Shell {
             saving: Task::ready(()),
             _tour: tour,
         };
-        shell.select(first, window, cx);
+        match shell.prefs["lastPage"].as_str().map(str::to_owned).filter(|id| shell.notes.sections.iter().any(|s| s.pages.iter().any(|p| p.id == *id))) {
+            Some(last) => shell.open(&last, window, cx),
+            None => shell.select(first, window, cx),
+        }
         shell
     }
 
@@ -181,29 +237,46 @@ impl Shell {
         match done {
             Ok(value) => Some(value),
             Err(err) => {
-                self.error = Some(format!("{what}: {err}"));
+                self.fail(format!("{what}: {err}"), cx);
                 None
             }
         }
     }
 
     fn remember(&mut self, cx: &mut Context<Self>) {
-        let prefs = json!({ "theme": theme::choice(), "ribbon": self.ribbon, "inkToShape": self.kit.to_shape });
-        let saved = self.notes.files.write(PREFS, prefs.to_string().as_bytes());
+        let sort = [Sort::Manual, Sort::Created, Sort::Modified, Sort::Name].iter().position(|s| *s == self.sort);
+        for (key, value) in [("theme", json!(theme::choice())), ("ribbon", json!(self.ribbon)), ("inkToShape", json!(self.kit.to_shape)), ("sort", json!(sort)), ("lastPage", json!(self.current))] {
+            self.prefs[key] = value;
+        }
+        let saved = self.notes.files.write(PREFS, self.prefs.to_string().as_bytes());
         self.told("Could not save the settings", saved, cx);
     }
 
     fn select(&mut self, section: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let first = self.notes.sections.get(section).filter(|s| !s.locked).and_then(|s| s.pages.first()).map(|p| p.id.clone());
+        // The page seen last there, or the first.
+        let first = self.notes.sections.get(section).filter(|s| !s.locked).and_then(|s| {
+            let last = self.prefs["sectionPages"][&s.id].as_str();
+            s.pages.iter().find(|p| Some(p.id.as_str()) == last).or(s.pages.first()).map(|p| p.id.clone())
+        });
         match first {
             Some(id) => self.open(&id, window, cx),
             None if self.save(cx) => {
                 self.section = section;
                 self.page = None;
+                self.current = None;
+                self.read_versions();
             }
             None => {}
         }
         cx.notify();
+    }
+
+    /// A section that was clicked. Its password is asked for if it has one.
+    fn choose(&mut self, section: usize, window: &mut Window, cx: &mut Context<Self>) {
+        match self.notes.sections.get(section).filter(|s| s.locked).map(|s| s.id.clone()) {
+            Some(id) => self.ask_password(id, None, window, cx),
+            None => self.select(section, window, cx),
+        }
     }
 
     fn open(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -213,19 +286,26 @@ impl Shell {
         }
         match self.notes.page(id) {
             Ok(value) => {
+                let mut guard = None;
                 if let Some(section) = self.notes.sections.iter().position(|s| s.pages.iter().any(|p| p.id == id)) {
                     self.section = section;
+                    let section = &self.notes.sections[section];
+                    guard = section.protected.then(|| section.id.clone());
+                    self.prefs["sectionPages"][&section.id] = json!(id);
                 }
+                self.current = Some(id.to_owned());
+                self.read_versions();
                 let root = self.root.clone();
                 let kit = self.kit.clone();
                 let page = cx.new(|cx| Page::new(value, &root, kit, window, cx));
+                page.update(cx, |p, _| p.guard = guard);
                 cx.subscribe(&page, |this, _, event: &page::Event, cx| {
                     if matches!(event, page::Event::Edited) {
                         this.dirty = true;
                         this.save_later(SAVE_AFTER, cx);
                     }
                     if let page::Event::Failed(why) = event {
-                        this.error = Some(why.clone());
+                        this.fail(why.clone(), cx);
                     }
                     // The ribbon shows how the text at the caret looks.
                     cx.notify();
@@ -233,7 +313,11 @@ impl Shell {
                 .detach();
                 self.page = Some(page);
             }
-            Err(err) => self.error = Some(format!("Could not open the page: {err}")),
+            Err(err) => {
+                self.fail(format!("Couldn't open this page: {err}"), cx);
+                self.page = None;
+                self.current = Some(id.to_owned());
+            }
         }
         cx.notify();
     }
@@ -266,7 +350,10 @@ impl Shell {
                         });
                         Ok(())
                     }
-                    None => Ok(()),
+                    None => this.notes.page(id).and_then(|mut page| {
+                        page["title"] = json!(name);
+                        this.notes.save(&mut page)
+                    }),
                 },
             };
             this.told("Could not change the name", done, cx);
@@ -279,6 +366,10 @@ impl Shell {
     }
 
     fn run(&mut self, act: Act, window: &mut Window, cx: &mut Context<Self>) {
+        if self.organize(&act, window, cx) {
+            self.target = self.target.take().filter(|_| !self.dialogs.is_empty());
+            return cx.notify();
+        }
         let active = self.page.as_ref().and_then(|p| p.read(cx).active());
         let on_text = |change: &dyn Fn(&mut Editor, &mut Context<Editor>), cx: &mut Context<Self>| {
             if let Some(editor) = &active {
@@ -380,18 +471,29 @@ impl Shell {
                 }
             }
             Act::NewPage => {
-                if !self.can_add_page() || !self.save(cx) {
-                    return;
-                }
-                let added = self.notes.add_page(self.section);
-                if let Some(id) = self.told("Could not create the page", added, cx) {
-                    self.view = View::Notebooks;
+                self.new_page(false, window, cx);
+            }
+            Act::Extra(which) => {
+                self.show_extra(which, cx);
+                self.read_versions();
+            }
+            Act::TagGroup(to) => self.list.group = to,
+            Act::TagScope(to) => {
+                self.list.scope = to;
+                self.find_tags(cx);
+            }
+            Act::RestoreVersion(page, at) => self.restore_version(&page, &at, window, cx),
+            Act::Unlock => self.choose(self.section, window, cx),
+            Act::Again => {
+                if let Some(id) = self.current.clone() {
                     self.open(&id, window, cx);
-                    if let Some(page) = &self.page {
-                        let focus = page.read(cx).title.focus_handle(cx);
-                        window.focus(&focus, cx);
-                    }
                 }
+            }
+            Act::Reply(reply) => self.reply(reply, window, cx),
+            Act::DefaultRules => {
+                let now = self.page.as_ref().map(|p| p.read(cx).value["rules"].clone()).filter(Value::is_string).unwrap_or_else(|| json!("college"));
+                self.prefs["defaultRules"] = if self.prefs["defaultRules"].is_string() { Value::Null } else { now };
+                self.remember(cx);
             }
             Act::NewSection | Act::NewNotebook => {
                 if !self.save(cx) {
@@ -444,11 +546,39 @@ impl Shell {
                 self.remember(cx);
                 window.refresh();
             }
-            Act::Sort(sort) => self.sort = sort,
+            Act::Sort(sort) => {
+                self.sort = sort;
+                self.remember(cx);
+            }
             Act::Menu(menu) => self.open_menu(menu, cx),
             Act::Source => cx.open_url(env!("CARGO_PKG_REPOSITORY")),
+            // Done above.
+            _ => {}
         }
         cx.notify();
+    }
+
+    /// What is in the place of the page when there is none.
+    fn empty_page(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let section = self.notes.sections.get(self.section).filter(|s| s.group.is_none());
+        let (icon, title, text, label, act) = match section {
+            Some(s) if s.locked => ("lock", "This section is password protected", "Enter its password to see its pages.", "Unlock", Act::Unlock),
+            Some(_) if self.current.is_some() => ("cloudOff", "This page can't be opened", "Its file may be damaged.", "Try again", Act::Again),
+            Some(_) => ("newPage", "No pages in this section", "Add a page to start writing.", "Add page", Act::NewPage),
+            None if self.notes.notebooks().is_empty() => ("notebook", "No notebooks yet", "Add a notebook to start writing.", "Add notebook", Act::NewNotebook),
+            None => ("notebook", "No sections yet", "Add a section to start writing.", "Add section", Act::NewSection),
+        };
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .text_color(theme.text3)
+            .child(icons::glyph(icon, 32., theme.text3, theme, cx))
+            .child(div().mt(px(8.)).text_size(px(16.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(theme.text2).child(title))
+            .child(div().mt(px(4.)).mb(px(12.)).child(text))
+            .child(self.button(label, true, false, theme).on_click(cx.listener(move |this, _, window, cx| this.run(act.clone(), window, cx))))
     }
 
     fn take_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -532,7 +662,7 @@ impl Shell {
                 let found = cx.background_executor().spawn(async move {
                     let Ok(files) = notes_core::Storage::open(root) else { return Vec::new() };
                     let hit = |(section, id): (usize, String)| {
-                        let value = read_json(&files, &format!("pages/{id}.json")).ok()??;
+                        let value = read_page(&files, &id)?;
                         let text = notes_core::parts::page_text(&value);
                         let folded = notes_core::parts::fold(&text);
                         words.iter().all(|w| folded.contains(w)).then(|| {
@@ -591,10 +721,7 @@ impl Render for Shell {
         let paper = div().relative().flex_1().h_full().min_w_0().bg(theme.paper);
         let paper = match &self.page {
             Some(page) => paper.child(page.clone()),
-            None => {
-                let text = if self.can_add_page() { "Press Add page to start writing." } else { "This section is password protected." };
-                paper.flex().items_center().justify_center().text_color(theme.text3).child(text)
-            }
+            None => paper.child(self.empty_page(&theme, cx)),
         };
         let paper = paper.when(self.full, |d| {
             d.child(
@@ -632,16 +759,38 @@ impl Render for Shell {
                     .when(notebooks && self.nav, |d| d.child(self.sections(&theme, cx)))
                     .when(notebooks && self.nav && self.pages, |d| d.child(self.page_list(&theme, cx)))
             })
-            .child(paper);
+            .child(paper)
+            .children(self.extra.filter(|_| !self.full).map(|which| self.extra_pane(which, &theme, cx)));
+        let context = self.menu("context", &theme, cx);
+        let dialogs = self.show_dialogs(&theme, cx);
+        let toasts = self.show_toasts(&theme, cx);
         div()
             .key_context("Shell")
+            .relative()
+            .capture_any_mouse_down(cx.listener(|this, _, _, _| this.used = Instant::now()))
+            .capture_key_down(cx.listener(|this, _, _, _| this.used = Instant::now()))
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                let (key, held) = (event.keystroke.key.as_str(), event.keystroke.modifiers);
+                if this.dialogs.is_empty() && this.focus.is_focused(window) && !held.control && !held.platform && this.pane_key(key, held.alt && held.shift, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &NewPage, window, cx| this.run(Act::NewPage, window, cx)))
             .on_action(cx.listener(|this, _: &SaveNow, window, cx| this.run(Act::Save, window, cx)))
             .on_action(cx.listener(|this, _: &FullPage, window, cx| this.run(Act::FullPage, window, cx)))
+            .on_action(cx.listener(|this, _: &NewSubpage, window, cx| this.run(Act::NewSubpage, window, cx)))
+            .on_action(cx.listener(|this, _: &NewSection, window, cx| this.run(Act::NewSection, window, cx)))
+            .on_action(cx.listener(|this, _: &MakeSubpage, window, cx| this.run(Act::Level(true), window, cx)))
+            .on_action(cx.listener(|this, _: &PromoteSubpage, window, cx| this.run(Act::Level(false), window, cx)))
+            .on_action(cx.listener(|this, _: &LockAll, window, cx| this.run(Act::LockAll, window, cx)))
+            .on_action(cx.listener(|this, _: &NextPage, window, cx| this.run(Act::StepPage(true), window, cx)))
+            .on_action(cx.listener(|this, _: &PreviousPage, window, cx| this.run(Act::StepPage(false), window, cx)))
             .on_action(cx.listener(|this, _: &FindNotes, window, cx| this.run(Act::View(View::Search), window, cx)))
-            .on_action(cx.listener(|this, _: &CloseMenu, _, cx| {
-                this.menu = None;
+            .on_action(cx.listener(|this, _: &CloseMenu, window, cx| {
+                if this.menu.take().is_none() {
+                    this.reply(dialog::Reply::Close, window, cx);
+                }
                 cx.notify();
             }))
             .size_full()
@@ -661,6 +810,9 @@ impl Render for Shell {
                     .child(self.ribbon(&theme, window, cx)),
             )
             .child(work)
+            .children(context)
+            .children(dialogs)
+            .children(toasts)
     }
 }
 
@@ -682,6 +834,15 @@ fn main() {
         cx.bind_keys(editor::keys());
         cx.bind_keys([
             KeyBinding::new(concat!(cmd!(), "-n"), NewPage, Some("Shell")),
+            KeyBinding::new(concat!(cmd!(), "-alt-n"), NewPage, Some("Shell")),
+            KeyBinding::new(concat!(cmd!(), "-alt-shift-n"), NewSubpage, Some("Shell")),
+            KeyBinding::new(concat!(cmd!(), "-alt-t"), NewSection, Some("Shell")),
+            KeyBinding::new(concat!(cmd!(), "-alt-]"), MakeSubpage, Some("Shell")),
+            KeyBinding::new(concat!(cmd!(), "-alt-["), PromoteSubpage, Some("Shell")),
+            KeyBinding::new(concat!(cmd!(), "-alt-l"), LockAll, Some("Shell")),
+            KeyBinding::new("ctrl-pagedown", NextPage, Some("Shell")),
+            KeyBinding::new("ctrl-pageup", PreviousPage, Some("Shell")),
+            KeyBinding::new(concat!(cmd!(), "-alt-f"), FindNotes, Some("Shell")),
             KeyBinding::new(concat!(cmd!(), "-s"), SaveNow, Some("Shell")),
             KeyBinding::new(concat!(cmd!(), "-e"), FindNotes, Some("Shell")),
             KeyBinding::new("f11", FullPage, Some("Shell")),

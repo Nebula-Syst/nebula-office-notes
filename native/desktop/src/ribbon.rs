@@ -5,6 +5,7 @@ use gpui::{div, prelude::*, px, AnyElement, App, Context, Div, Focusable, FontWe
 use crate::editor::{self, color, Format, State};
 use crate::menu::{row, Act, Item, View};
 use crate::page::{Change, Kit, Select, Tool};
+use crate::panes::Extra;
 use crate::theme::{self, Theme};
 use crate::{icons, Shell};
 use notes_core::colors;
@@ -380,7 +381,7 @@ impl Shell {
         let tags = vec![
             plain(self.big("todoDone", "To Do Tag", &["To Do"], act(Format::Tag("todo")), todo, now, cx)),
             tags,
-            plain(self.big("findTags", "Find Tags", &["Find Tags"], None, false, now, cx)),
+            plain(self.big("findTags", "Find Tags", &["Find Tags"], Some(Act::Extra(Extra::Tags)), self.extra == Some(Extra::Tags), now, cx)),
         ];
         vec![
             group(clipboard, true, theme),
@@ -538,7 +539,7 @@ impl Shell {
                 false,
                 theme,
             ),
-            group(vec![b("trash", "Deleted Notes", &["Deleted", "Notes"], None, cx), b("history", "Page Versions", &["Page", "Versions"], None, cx)], false, theme),
+            group(vec![b("trash", "Deleted Notes", &["Deleted", "Notes"], Some(Act::DeletedNotes), cx), self.big("history", "Page Versions", &["Page", "Versions"], page.then_some(Act::Extra(Extra::Versions)), self.extra == Some(Extra::Versions), now, cx).into_any_element()], false, theme),
             group(
                 vec![
                     b("zoomOut", "Zoom Out", &["Zoom", "Out"], None, cx),
@@ -703,9 +704,22 @@ impl Shell {
     fn commands(&self) -> Vec<Item> {
         let page = self.page.is_some();
         vec![
-            row("New Page", "newPage", Act::NewPage).keys("Ctrl+N").when(self.can_add_page()).into(),
-            row("New Section", "newSection", Act::NewSection).into(),
+            row("New Page", "newPage", Act::NewPage).keys("Ctrl+Alt+N").into(),
+            row("New Subpage", "subpage", Act::NewSubpage).keys("Ctrl+Alt+Shift+N").into(),
+            row("New Section", "newSection", Act::NewSection).keys("Ctrl+Alt+T").into(),
+            row("New Section Group", "sectionGroup", Act::NewGroup(None)).into(),
             row("New Notebook", "notebook", Act::NewNotebook).into(),
+            row("Make Subpage", "subpage", Act::Level(true)).keys("Ctrl+Alt+]").when(page).into(),
+            row("Promote Subpage", "promote", Act::Level(false)).keys("Ctrl+Alt+[").when(page).into(),
+            row("Move or Copy Page...", "folderOpen", Act::MoveOrCopy).when(page).into(),
+            row("Copy Link to Page", "link", Act::CopyLink).when(page).into(),
+            row("Delete Page", "trash", Act::DeletePage).when(page).into(),
+            row("Next Page", "down", Act::StepPage(true)).keys("Ctrl+PageDown").when(page).into(),
+            row("Previous Page", "up", Act::StepPage(false)).keys("Ctrl+PageUp").when(page).into(),
+            row("Lock All Protected Sections", "lock", Act::LockAll).keys("Ctrl+Alt+L").into(),
+            row("Deleted Notes", "trash", Act::DeletedNotes).into(),
+            row("Page Versions", "history", Act::Extra(Extra::Versions)).when(page).into(),
+            row("Find Tags", "findTags", Act::Extra(Extra::Tags)).into(),
             row("Search Notebooks", "search", Act::View(View::Search)).keys("Ctrl+E").into(),
             row("Recent Notes", "recent", Act::View(View::Recent)).into(),
             row("Copy Page as Text", "copy", Act::CopyPage).when(page).into(),
@@ -740,9 +754,9 @@ impl Shell {
             }
             "file" => {
                 let mut items: Vec<Item> = vec![
-                    row("New Page", "newPage", Act::NewPage).keys("Ctrl+N").when(self.can_add_page()).into(),
-                    row("New Section", "newSection", Act::NewSection).into(),
-                    row("New Section Group", "sectionGroup", None).into(),
+                    row("New Page", "newPage", Act::NewPage).keys("Ctrl+Alt+N").when(self.can_add_page()).into(),
+                    row("New Section", "newSection", Act::NewSection).keys("Ctrl+Alt+T").into(),
+                    row("New Section Group", "sectionGroup", Act::NewGroup(None)).into(),
                     row("New Notebook...", "notebook", Act::NewNotebook).into(),
                     Item::Line,
                     row("Import...", "upload", None).into(),
@@ -751,12 +765,11 @@ impl Shell {
                     row("Print...", "print", None).into(),
                     Item::Line,
                     row("Save Now", "sync", Act::Save).keys("Ctrl+S").into(),
-                    row("Deleted Notes", "trash", None).into(),
-                    row("Lock All Protected Sections", "lock", None).into(),
-                    Item::Head("Theme"),
+                    row("Deleted Notes", "trash", Act::DeletedNotes).into(),
+                    row("Lock All Protected Sections", "lock", Act::LockAll).keys("Ctrl+Alt+L").into(),
+                    row("Theme", ["monitor", "sun", "moon"][usize::from(theme::choice()).min(2)], None).sub(themes().collect()).into(),
+                    Item::Line,
                 ];
-                items.extend(themes());
-                items.push(Item::Line);
                 items.push(row("About Notes", "info", Act::Source).into());
                 items
             }
@@ -822,7 +835,7 @@ impl Shell {
             "tags" => {
                 let on = |id: &str| state.as_ref().is_some_and(|s| s.tags.iter().any(|t| t == id));
                 let mut items: Vec<Item> = NOTE_TAGS.iter().zip(TAG_ICONS).map(|(tag, icon)| row(tag.label, icon, Act::Format(Format::Tag(tag.id))).checked(on(tag.id)).when(body).into()).collect();
-                items.extend([Item::Line, row("Remove Tag", "x", Act::Format(Format::NoTags)).when(body).into(), row("Find Tags", "findTags", None).into()]);
+                items.extend([Item::Line, row("Remove Tag", "x", Act::Format(Format::NoTags)).when(body).into(), row("Find Tags", "findTags", Act::Extra(Extra::Tags)).into()]);
                 items
             }
             "panes" => vec![
@@ -846,7 +859,7 @@ impl Shell {
                     }
                     items.push(row(*label, "", Act::Rules(Some(kind))).checked(now.as_deref() == Some(kind)).into());
                 }
-                items.extend([Item::Line, row("None", "", Act::Rules(None)).checked(now.is_none()).into()]);
+                items.extend([Item::Line, row("None", "", Act::Rules(None)).checked(now.is_none()).into(), Item::Line, row("Always Create Pages with Rule Lines", "", Act::DefaultRules).checked(self.prefs["defaultRules"].is_string()).into()]);
                 items
             }
             "sort" => {
@@ -859,9 +872,11 @@ impl Shell {
                 let current = self.notebook();
                 let mut items = vec![Item::Head("Notebooks")];
                 items.extend(self.notes.notebooks().into_iter().enumerate().map(|(i, n)| row(n.name, "", Act::Notebook(i)).swatch(color(colors::section(&n.color, theme.dark))).checked(i == current).into()));
-                items.extend([Item::Line, row("Add Notebook", "plus", Act::NewNotebook).into(), row("Rename Notebook", "penLine", Act::RenameNotebook).into()]);
+                items.extend([Item::Line, row("Add Notebook", "plus", Act::NewNotebook).into(), row("Notebook Settings", "notebook", None).sub(self.notebook_items(theme)).into()]);
                 items
             }
+            "context" => self.context_items(theme),
+            "tagGroup" | "tagScope" => self.extra_items(id),
             _ => Vec::new(),
         }
     }

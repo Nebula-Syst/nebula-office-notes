@@ -209,6 +209,8 @@ pub struct Editor {
     next: Vec<Format>,
     /// Set in a single line, such as a title: what it says when empty.
     hint: Option<SharedString>,
+    /// A password, which is not shown.
+    secret: bool,
     undo: Vec<(Rich, usize)>,
     redo: Vec<(Rich, usize)>,
     /// In a page, what it has to undo is the page's: where that is kept, and
@@ -270,6 +272,7 @@ impl Editor {
             light: false,
             next: Vec::new(),
             hint: None,
+            secret: false,
             undo: Vec::new(),
             redo: Vec::new(),
             log: None,
@@ -354,6 +357,11 @@ impl Editor {
     /// As wide as its text, up to the width it has now.
     pub fn fitting(mut self, least: f32) -> Self {
         self.fits = Some(px(least));
+        self
+    }
+
+    pub fn secret(mut self) -> Self {
+        self.secret = true;
         self
     }
 
@@ -779,19 +787,19 @@ impl Editor {
 
     pub fn copy(&mut self, cx: &mut Context<Self>) {
         let range = self.selection();
-        if range.is_empty() {
+        if range.is_empty() || self.secret {
             return;
         }
         // A picture on its own goes as a picture.
         if let (Some(Object::Picture { asset, .. }), true) = (self.rich.object_at(self.rich.chars(range.start)), range.len() == OBJECT.len_utf8()) {
-            let format = match asset.rsplit('.').next() {
+            let format = match Some(assets::extension_of(&asset).as_str()) {
                 Some("png") => Some(ImageFormat::Png),
                 Some("jpg" | "jpeg") => Some(ImageFormat::Jpeg),
                 Some("webp") => Some(ImageFormat::Webp),
                 Some("gif") => Some(ImageFormat::Gif),
                 _ => None,
             };
-            let bytes = self.pictures.as_ref().and_then(|p| std::fs::read(assets::path(&p.read(cx).root, &asset)?).ok());
+            let bytes = self.pictures.as_ref().and_then(|p| assets::bytes(&p.read(cx).root, &asset).ok());
             if let (Some(format), Some(bytes)) = (format, bytes) {
                 cx.write_to_clipboard(ClipboardItem::new_image(&gpui::Image::from_bytes(format, bytes)));
             }
@@ -903,6 +911,8 @@ impl Editor {
                             // Room for the icon, in as many bytes as the character.
                             shown.push('\u{2003}');
                         }
+                        // As many bytes as there are, or the caret would go astray.
+                        None if self.secret => shown.extend(rest[..bytes].chars().map(|c| ['*', '\u{b7}', '\u{2022}', '\u{1f512}'][c.len_utf8() - 1])),
                         None => shown.push_str(&rest[..bytes]),
                     }
                 }
@@ -1133,8 +1143,8 @@ impl Render for Editor {
             .on_action(cx.listener(|this, _: &Copy, _, cx| this.copy(cx)))
             .on_action(cx.listener(|this, _: &Cut, _, cx| this.cut(cx)))
             .on_action(cx.listener(|this, _: &Paste, _, cx| this.paste(cx)))
-            .on_action(cx.listener(|this, _: &Deeper, _, cx| if this.cell { cx.emit(Event::Leave(Way::Next)) } else { this.format(Format::Indent(true), cx) }))
-            .on_action(cx.listener(|this, _: &Shallower, _, cx| if this.cell { cx.emit(Event::Leave(Way::Before)) } else { this.format(Format::Indent(false), cx) }))
+            .on_action(cx.listener(|this, _: &Deeper, _, cx| if this.cell || this.hint.is_some() { cx.emit(Event::Leave(Way::Next)) } else { this.format(Format::Indent(true), cx) }))
+            .on_action(cx.listener(|this, _: &Shallower, _, cx| if this.cell || this.hint.is_some() { cx.emit(Event::Leave(Way::Before)) } else { this.format(Format::Indent(false), cx) }))
             .on_action(cx.listener(|_, _: &Escape, _, cx| cx.emit(Event::Escape)))
             .on_action(cx.listener(|this, _: &Undo, _, cx| this.step_history(true, cx)))
             .on_action(cx.listener(|this, _: &Redo, _, cx| this.step_history(false, cx)))

@@ -10,7 +10,10 @@ use serde_json::{json, Value};
 
 pub struct Notes {
     pub files: Storage,
-    notebooks: Vec<Value>,
+    pub(crate) notebooks: Vec<Value>,
+    pub(crate) trash: Vec<Value>,
+    /// The page whose last version was kept, and when.
+    pub(crate) kept: Option<(String, std::time::Instant)>,
     pub sections: Vec<Section>,
 }
 
@@ -27,7 +30,9 @@ pub struct Section {
     pub id: String,
     pub name: String,
     pub color: String,
+    /// It has a password, and it was not given.
     pub locked: bool,
+    pub protected: bool,
     pub pages: Vec<Meta>,
 }
 
@@ -91,8 +96,14 @@ pub fn read_json(files: &Storage, path: &str) -> io::Result<Option<Value>> {
     files.read(path)?.map(|bytes| serde_json::from_slice(&bytes).map_err(io::Error::from)).transpose()
 }
 
-fn write_json(files: &Storage, path: &str, value: &Value) -> io::Result<()> {
+pub(crate) fn write_json(files: &Storage, path: &str, value: &Value) -> io::Result<()> {
     files.write(path, &serde_json::to_vec(value)?)
+}
+
+fn write_notebook(files: &Storage, notebook: &Value) -> io::Result<()> {
+    let mut sealed = notebook.clone();
+    crate::library::seal_lists(&mut sealed)?;
+    write_json(files, &format!("notebooks/{}.json", text(notebook, "id")), &sealed)
 }
 
 /// Now, as JavaScript's `toISOString` writes it.
@@ -112,8 +123,19 @@ pub fn now() -> String {
 }
 
 pub fn new_id(kind: char) -> String {
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    format!("{kind}{nanos:x}")
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    // The clock may say the same twice.
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+    let last = LAST.fetch_max(nanos, Ordering::Relaxed);
+    let id = if nanos > last { nanos } else { LAST.fetch_add(1, Ordering::Relaxed) + 1 };
+    format!("{kind}{id:x}")
+}
+
+/// A page as it is in its file, for the search. None if it can't be read.
+pub fn read_page(files: &Storage, id: &str) -> Option<Value> {
+    let raw = read_json(files, &format!("pages/{id}.json")).ok()??;
+    if raw["sealed"].is_string() { crate::crypto::all_keys().iter().find_map(|key| crate::crypto::open_json(key, &raw["sealed"])) } else { Some(raw) }
 }
 
 impl Notes {
@@ -134,18 +156,25 @@ impl Notes {
         if notebooks.is_empty() {
             let (now, page) = (now(), new_id('p'));
             let meta = json!({ "id": page, "title": "", "level": 0, "created": now, "modified": now });
-            let section = json!({ "id": new_id('s'), "type": "section", "name": "Notas", "color": "blue", "created": now, "modified": now, "pages": [meta] });
-            let notebook = json!({ "id": new_id('n'), "v": 1, "name": "Mi cuaderno", "color": "purple", "created": now, "modified": now, "sections": [section] });
+            let section = json!({ "id": new_id('s'), "type": "section", "name": "Quick Notes", "color": "yellow", "created": now, "modified": now, "pages": [meta] });
+            let second = json!({ "id": new_id('s'), "type": "section", "name": "New Section 1", "color": "green", "created": now, "modified": now, "pages": [] });
+            let notebook = json!({ "id": new_id('n'), "v": 1, "name": "My Notebook", "color": "purple", "created": now, "modified": now, "sections": [section, second] });
             write_json(&files, &format!("pages/{page}.json"), &empty_page(&page, &now))?;
             write_json(&files, &format!("notebooks/{}.json", text(&notebook, "id")), &notebook)?;
             notebooks.push(notebook);
         }
-        let mut notes = Self { files, notebooks, sections: Vec::new() };
+        let trash = if let Value::Array(list) = trash { list } else { Vec::new() };
+        let mut notes = Self { files, notebooks, trash, kept: None, sections: Vec::new() };
         notes.index();
+        // Opened again, they are locked again.
+        notes.sections.iter().filter(|s| s.protected).for_each(|s| crate::crypto::forget(&s.id));
+        notes.index();
+        // What can't be deleted now will be another day.
+        let _ = notes.purge_old();
         Ok(notes)
     }
 
-    fn index(&mut self) {
+    pub(crate) fn index(&mut self) {
         self.sections.clear();
         for (i, notebook) in self.notebooks.iter().enumerate() {
             collect(&notebook["sections"], i, text(notebook, "name"), (0, false), &mut self.sections);
@@ -153,7 +182,7 @@ impl Notes {
     }
 
     pub fn page(&self, id: &str) -> io::Result<Value> {
-        Ok(read_json(&self.files, &format!("pages/{id}.json"))?.unwrap_or_else(|| empty_page(id, &now())))
+        self.open_page(id, read_json(&self.files, &format!("pages/{id}.json"))?)
     }
 
     /// Writes a page, and its title and date in the notebook.
@@ -161,13 +190,16 @@ impl Notes {
         let now = now();
         page["modified"] = json!(now);
         let id = text(page, "id").to_owned();
-        write_json(&self.files, &format!("pages/{id}.json"), page)?;
+        // Not keeping a version is no reason not to save.
+        let _ = self.keep_version(page);
+        let section = self.protection(&id);
+        self.write_page(page, section.as_deref())?;
         for notebook in &mut self.notebooks {
             if let Some(meta) = find(&mut notebook["sections"], &id) {
                 meta["title"] = page["title"].clone();
                 meta["modified"] = json!(now);
                 notebook["modified"] = json!(now);
-                write_json(&self.files, &format!("notebooks/{}.json", text(notebook, "id")), notebook)?;
+                write_notebook(&self.files, notebook)?;
                 break;
             }
         }
@@ -179,10 +211,10 @@ impl Notes {
         self.notebooks.iter().map(|n| Notebook { id: text(n, "id").into(), name: text(n, "name").into(), color: text(n, "color").into() }).collect()
     }
 
-    fn touch(&mut self, notebook: usize) -> io::Result<()> {
+    pub(crate) fn touch(&mut self, notebook: usize) -> io::Result<()> {
         let notebook = &mut self.notebooks[notebook];
         notebook["modified"] = json!(now());
-        write_json(&self.files, &format!("notebooks/{}.json", text(notebook, "id")), notebook)?;
+        write_notebook(&self.files, notebook)?;
         self.index();
         Ok(())
     }
@@ -216,7 +248,7 @@ impl Notes {
     }
 
     /// Changes a field of a section, a group or a page in its notebook.
-    fn set(&mut self, id: &str, key: &str, change: impl Fn(&Value) -> Value) -> io::Result<()> {
+    pub(crate) fn set(&mut self, id: &str, key: &str, change: impl Fn(&Value) -> Value) -> io::Result<()> {
         for i in 0..self.notebooks.len() {
             if let Some(node) = find(&mut self.notebooks[i]["sections"], id) {
                 node[key] = change(&node[key]);
@@ -242,20 +274,21 @@ impl Notes {
 
     pub fn add_page(&mut self, section: usize) -> io::Result<String> {
         let (now, id) = (now(), new_id('p'));
-        write_json(&self.files, &format!("pages/{id}.json"), &empty_page(&id, &now))?;
+        let sealed = self.sections[section].protected.then(|| self.sections[section].id.clone());
+        self.write_page(&empty_page(&id, &now), sealed.as_deref())?;
         let Section { notebook, id: section, .. } = &self.sections[section];
         let notebook = &mut self.notebooks[*notebook];
         if let Some(pages) = find(&mut notebook["sections"], section).and_then(|s| s["pages"].as_array_mut()) {
             pages.push(json!({ "id": id, "title": "", "level": 0, "created": now, "modified": now }));
         }
         notebook["modified"] = json!(now);
-        write_json(&self.files, &format!("notebooks/{}.json", text(notebook, "id")), notebook)?;
+        write_notebook(&self.files, notebook)?;
         self.index();
         Ok(id)
     }
 }
 
-fn empty_page(id: &str, now: &str) -> Value {
+pub(crate) fn empty_page(id: &str, now: &str) -> Value {
     json!({ "id": id, "v": 1, "title": "", "created": now, "modified": now, "color": null, "rules": null, "ruleColor": null, "outlines": [], "ink": [] })
 }
 
@@ -272,7 +305,8 @@ fn collect(nodes: &Value, notebook: usize, notebook_name: &str, (depth, hidden):
             id: text(node, "id").into(),
             name: text(node, "name").into(),
             color: text(node, "color").into(),
-            locked: node["locked"].is_object(),
+            locked: node["locked"].is_object() && crate::crypto::key(text(node, "id")).is_none(),
+            protected: node["locked"].is_object(),
             pages: pages.map(|p| Meta { id: text(p, "id").into(), title: text(p, "title").into(), level: p["level"].as_f64().unwrap_or_default() as u8, collapsed: p["collapsed"] == true, created: text(p, "created").into(), modified: text(p, "modified").into() }).collect(),
         });
         if let Some(folded) = group {
@@ -282,7 +316,7 @@ fn collect(nodes: &Value, notebook: usize, notebook_name: &str, (depth, hidden):
 }
 
 /// The section or page with this id.
-fn find<'a>(nodes: &'a mut Value, id: &str) -> Option<&'a mut Value> {
+pub(crate) fn find<'a>(nodes: &'a mut Value, id: &str) -> Option<&'a mut Value> {
     for node in nodes.as_array_mut()? {
         if node["id"] == id {
             return Some(node);

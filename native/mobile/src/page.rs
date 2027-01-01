@@ -294,7 +294,7 @@ impl Page {
         let id = text(&self.value, "id").to_owned();
         std::thread::spawn(move || {
             for asset in wanted {
-                let Some(small) = assets::path(&root, &asset).and_then(|p| assets::read(&p, PICTURE)) else { continue };
+                let Some(small) = assets::read(&root, &asset, PICTURE) else { continue };
                 let pixels = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(small.as_raw(), small.width(), small.height());
                 let id = id.clone();
                 // The window may be gone.

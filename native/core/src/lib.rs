@@ -3,15 +3,18 @@
 
 pub mod assets;
 pub mod colors;
+pub mod crypto;
 pub mod dates;
 pub mod grid;
 pub mod icons;
 pub mod ink;
 mod icons_data;
+pub mod library;
 pub mod look;
 pub mod notes;
 pub mod parts;
 pub mod rich;
+pub mod tags;
 
 pub use nebula_storage::Storage;
 

@@ -16,7 +16,7 @@ use std::time::Duration;
 use notes_core::colors;
 use notes_core::ink::{self, Kit, Tool as Kind};
 use notes_core::look::markdown;
-use notes_core::notes::{listed, now, read_json, text, Meta, Notes, Section, Sort};
+use notes_core::notes::{listed, now, read_json, read_page, text, Meta, Notes, Section, Sort};
 use notes_core::parts::{fold, page_text, snippet};
 use notes_core::Storage;
 use serde_json::{json, Value};
@@ -706,7 +706,7 @@ fn search(state: &Shared, query: &str) {
             if latest.load(Ordering::SeqCst) != id {
                 return;
             }
-            let Ok(Some(value)) = read_json(&files, &format!("pages/{page}.json")) else { continue };
+            let Some(value) = read_page(&files, &page) else { continue };
             let text = page_text(&value);
             let folded = fold(&text);
             if words.iter().all(|w| folded.contains(w)) {

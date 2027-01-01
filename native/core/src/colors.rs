@@ -68,6 +68,12 @@ fn pick(list: &'static [Named], id: &str, dark: bool) -> Option<&'static str> {
     list.iter().find(|c| c.id == id).map(|c| if dark { c.dark } else { c.light })
 }
 
+/// What the color of a section is called.
+pub fn label(id: &str) -> &'static str {
+    const NAMES: [&str; 16] = ["Blue", "Yellow", "Green", "Red", "Purple", "Cyan", "Orange", "Magenta", "Blue Mist", "Lavender", "Tan", "Lemon Lime", "Apple", "Teal", "Red Chalk", "Silver"];
+    SECTIONS.iter().position(|c| c.id == id).map_or("", |i| NAMES[i])
+}
+
 pub fn section(id: &str, dark: bool) -> &'static str {
     pick(&SECTIONS, id, dark).unwrap_or(if dark { "#4f4f4f" } else { "#c8c8c8" })
 }
