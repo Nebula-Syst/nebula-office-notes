@@ -1,6 +1,6 @@
 {
   "name": "nebula-office-notes",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Notes: a free-form digital notebook. Notebooks, sections, pages, tags, ink and search, stored on your own device.",
   "type": "module",
   "private": true,
