@@ -9,7 +9,7 @@ type Tag = Rc<str>;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Block {
-    id: u32,
+    pub(crate) id: u32,
     pub tag: Tag,
 }
 
@@ -24,11 +24,17 @@ impl Block {
 pub struct Para {
     pub blocks: Vec<Block>,
     /// Ends in the `<br>` a browser leaves to give an empty paragraph height.
-    filler: bool,
+    pub(crate) filler: bool,
 }
 
 /// The character that stands for a picture or an attached file.
 pub const OBJECT: char = '\u{fffc}';
+
+/// The element of an equation.
+pub fn equation(tex: &str) -> String {
+    let tex = escape(tex).replace('"', "&quot;");
+    format!("<span class=\"nt-math\" data-tex=\"{tex}\" contenteditable=\"false\">")
+}
 
 /// What an [`OBJECT`] stands for.
 #[derive(Clone, Debug, PartialEq)]
@@ -36,6 +42,7 @@ pub enum Object {
     /// Without a width, it is shown as wide as it is.
     Picture { asset: String, width: Option<f32> },
     File { asset: String, name: String, size: u64, kind: String },
+    Equation { tex: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -51,7 +58,7 @@ pub struct Rich {
     /// Runs of characters with the same mark, in order: `(characters, mark)`.
     pub runs: Vec<(usize, Rc<Mark>)>,
     pub paras: Vec<Para>,
-    next_id: u32,
+    pub(crate) next_id: u32,
 }
 
 pub enum Token<'a> {
@@ -113,6 +120,7 @@ pub fn decode(text: &str) -> String {
                 "quot" => '"',
                 "apos" => '\'',
                 "nbsp" => '\u{a0}',
+                _ if !name.starts_with('#') => named(name)?,
                 _ => {
                     let n = name.strip_prefix('#')?;
                     let code = n.strip_prefix(['x', 'X']).map_or_else(|| n.parse().ok(), |h| u32::from_str_radix(h, 16).ok())?;
@@ -127,6 +135,17 @@ pub fn decode(text: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// The letters HTML names, as pages from elsewhere have them.
+fn named(name: &str) -> Option<char> {
+    const LATIN: &str = "nbsp iexcl cent pound curren yen brvbar sect uml copy ordf laquo not shy reg macr deg plusmn sup2 sup3 acute micro para middot cedil sup1 ordm raquo frac14 frac12 frac34 iquest Agrave Aacute Acirc Atilde Auml Aring AElig Ccedil Egrave Eacute Ecirc Euml Igrave Iacute Icirc Iuml ETH Ntilde Ograve Oacute Ocirc Otilde Ouml times Oslash Ugrave Uacute Ucirc Uuml Yacute THORN szlig agrave aacute acirc atilde auml aring aelig ccedil egrave eacute ecirc euml igrave iacute icirc iuml eth ntilde ograve oacute ocirc otilde ouml divide oslash ugrave uacute ucirc uuml yacute thorn yuml";
+    const MORE: [(&str, char); 22] = [
+        ("ensp", '\u{2002}'), ("emsp", '\u{2003}'), ("thinsp", '\u{2009}'), ("zwnj", '\u{200c}'), ("zwj", '\u{200d}'), ("ndash", '–'), ("mdash", '—'), ("lsquo", '‘'), ("rsquo", '’'), ("sbquo", '‚'), ("ldquo", '“'),
+        ("rdquo", '”'), ("bdquo", '„'), ("bull", '•'), ("hellip", '…'), ("lsaquo", '‹'), ("rsaquo", '›'), ("euro", '€'), ("trade", '™'), ("larr", '←'), ("rarr", '→'), ("minus", '−'),
+    ];
+    let latin = LATIN.split(' ').position(|n| n == name).and_then(|i| char::from_u32(160 + i as u32));
+    latin.or_else(|| MORE.iter().find(|m| m.0 == name).map(|m| m.1))
 }
 
 fn encode(c: char, out: &mut String) {
@@ -279,7 +298,7 @@ impl Rich {
                     rich.place(&blocks, &mut placed);
                     rich.append(OBJECT, &inline, Some(raw.into()));
                 }
-                Token::Open("span", raw) if raw.contains("\"nt-file\"") => {
+                Token::Open("span", raw) if raw.contains("\"nt-file\"") || raw.contains("\"nt-math\"") => {
                     rich.place(&blocks, &mut placed);
                     rich.append(OBJECT, &inline, Some(raw.into()));
                     in_tag = true;
@@ -469,7 +488,7 @@ impl Rich {
     }
 
     /// The run that starts at a character, splitting one if needed.
-    fn split(&mut self, at: usize) -> usize {
+    pub(crate) fn split(&mut self, at: usize) -> usize {
         let mut start = 0;
         for i in 0..self.runs.len() {
             if start == at {
@@ -487,7 +506,7 @@ impl Rich {
     }
 
     /// Joins neighbours that look the same again.
-    fn join(&mut self) {
+    pub(crate) fn join(&mut self) {
         self.runs.dedup_by(|b, a| {
             let same = a.1.atom.is_none() && a.1 == b.1;
             if same {
@@ -497,7 +516,7 @@ impl Rich {
         });
     }
 
-    fn cut(&mut self, range: Range<usize>) {
+    pub(crate) fn cut(&mut self, range: Range<usize>) {
         let (from, to) = (self.split(range.start), self.split(range.end));
         self.runs.drain(from..to);
         let bytes = self.bytes(range.start)..self.bytes(range.end);
@@ -559,9 +578,59 @@ impl Rich {
         self.runs[run].1 = Rc::new(Mark { tags: Vec::new(), atom: Some(raw.into()) });
     }
 
+    /// The element of a picture, a file or an equation, as written.
+    pub fn raw_at(&self, at: usize) -> Option<&str> {
+        self.mark_at(at)?.atom.as_deref()
+    }
+
+    /// Writes the element at a character another way.
+    pub fn set_raw(&mut self, at: usize, raw: &str) {
+        if self.raw_at(at).is_some() {
+            let run = self.split(at);
+            self.split(at + 1);
+            let tags = self.runs[run].1.tags.clone();
+            self.runs[run].1 = Rc::new(Mark { tags, atom: Some(raw.into()) });
+        }
+    }
+
+    /// The link a character is in: its characters and its address.
+    pub fn link_at(&self, at: usize) -> Option<(Range<usize>, String)> {
+        let link = |mark: &Mark| mark.tags.iter().find(|t| name(t) == "a").cloned();
+        let tag = self.mark_at(at).and_then(|m| link(m)).filter(|t| attr(t, "href").is_some())?;
+        let same = |i: usize| self.mark_at(i).and_then(|m| link(m)).as_ref() == Some(&tag);
+        let start = (0..at).rev().take_while(|i| same(*i)).last().unwrap_or(at);
+        let end = (at..self.len()).take_while(|i| same(*i)).last().unwrap_or(at) + 1;
+        Some((start..end, attr(&tag, "href")?))
+    }
+
+    /// Makes characters a link, or no longer one.
+    pub fn set_link(&mut self, range: Range<usize>, href: Option<&str>) {
+        let open = href.map(|href| -> Tag {
+            let href = escape(href).replace('"', "&quot;");
+            let out = if href.starts_with('#') { "" } else { " target=\"_blank\" rel=\"noopener noreferrer\"" };
+            format!("<a href=\"{href}\"{out}>").into()
+        });
+        let from = self.split(range.start);
+        let to = self.split(range.end);
+        for (_, mark) in &mut self.runs[from..to] {
+            let mut new = (**mark).clone();
+            new.tags.retain(|t| name(t) != "a");
+            if let Some(open) = &open {
+                new.tags.insert(0, open.clone());
+            }
+            *mark = Rc::new(new);
+        }
+        self.join();
+    }
+
     /// The picture or file at a character.
     pub fn object_at(&self, at: usize) -> Option<Object> {
         let raw = self.mark_at(at)?.atom.as_deref()?;
+        if name(raw) == "span" {
+            if let Some(tex) = attr(raw, "data-tex") {
+                return Some(Object::Equation { tex });
+            }
+        }
         let asset = attr(raw, "data-asset")?;
         if name(raw) == "img" {
             let width = crate::parts::css(raw, "width").and_then(|w| w.trim_end_matches("px").parse().ok()).or_else(|| attr(raw, "width")?.parse().ok());
@@ -688,8 +757,21 @@ impl Rich {
         self.split_lists();
     }
 
+    /// The marks of the lists of a range, made lists if they weren't.
+    pub fn set_list_style(&mut self, range: Range<usize>, kind: &str, style: &str) {
+        let lines = self.para_at(range.start)..self.para_at(range.end) + 1;
+        let listed = |p: &Para| p.blocks.iter().rev().find(|b| matches!(name(&b.tag), "ul" | "ol")).is_some_and(|b| name(&b.tag) == kind);
+        if !self.paras[lines.clone()].iter().all(listed) {
+            self.toggle_list(range, kind);
+        }
+        let ids: Vec<u32> = self.paras[lines].iter().filter_map(|p| Some(p.blocks.iter().rev().find(|b| name(&b.tag) == kind)?.id)).collect();
+        for block in self.paras.iter_mut().flat_map(|p| &mut p.blocks).filter(|b| ids.contains(&b.id)) {
+            block.tag = with_css(&block.tag, "list-style-type", Some(style)).into();
+        }
+    }
+
     /// A list interrupted by other paragraphs goes on as another list.
-    fn split_lists(&mut self) {
+    pub(crate) fn split_lists(&mut self) {
         let mut seen: Vec<(u32, usize)> = Vec::new();
         let mut renamed: Vec<(u32, u32)> = Vec::new();
         for i in 0..self.paras.len() {
@@ -718,7 +800,7 @@ impl Rich {
     }
 
     /// The character a paragraph starts at.
-    fn start_of(&self, line: usize) -> usize {
+    pub(crate) fn start_of(&self, line: usize) -> usize {
         self.text.split('\n').take(line).map(|l| l.chars().count() + 1).sum()
     }
 
@@ -956,9 +1038,23 @@ mod tests {
 
     #[test]
     fn leaves_what_it_cannot_edit() {
-        for html in ["<table><tbody><tr><td>a</td></tr></tbody></table>", "<p><img src=\"https://x.y/a.png\"></p>", "<pre>a\nb</pre>", "<p><span class=\"nt-math\" data-tex=\"x\"></span></p>"] {
+        for html in ["<table><tbody><tr><td>a</td></tr></tbody></table>", "<p><img src=\"https://x.y/a.png\"></p>", "<pre>a\nb</pre>"] {
             assert!(Rich::parse(html).is_none(), "{html}");
         }
+    }
+
+    #[test]
+    fn equations_and_links_are_found() {
+        let html = "<p>a<span class=\"nt-math\" data-tex=\"a &lt; b\" contenteditable=\"false\"></span><a href=\"#page=p1\">bc</a>d</p>";
+        let mut r = rich(html);
+        assert_eq!((r.text.as_str(), r.html().as_str()), ("a\u{fffc}bcd", html));
+        assert_eq!(r.object_at(1), Some(Object::Equation { tex: "a < b".into() }));
+        assert_eq!((r.link_at(1), r.link_at(2)), (None, Some((2..4, "#page=p1".into()))));
+        r.set_raw(1, &equation("\"x\""));
+        assert_eq!(r.object_at(1), Some(Object::Equation { tex: "\"x\"".into() }));
+        r.set_link(2..4, None);
+        r.set_link(0..1, Some("https://x.y"));
+        assert!(r.html().starts_with("<p><a href=\"https://x.y\" target=\"_blank\" rel=\"noopener noreferrer\">a</a><span") && r.html().ends_with("</span>bcd</p>"));
     }
 
     #[test]

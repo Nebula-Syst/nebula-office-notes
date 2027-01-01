@@ -130,6 +130,33 @@ pub fn hex(value: &str) -> Option<String> {
     }
 }
 
+fn roman(mut n: usize) -> String {
+    const PARTS: [(usize, &str); 13] = [(1000, "m"), (900, "cm"), (500, "d"), (400, "cd"), (100, "c"), (90, "xc"), (50, "l"), (40, "xl"), (10, "x"), (9, "ix"), (5, "v"), (4, "iv"), (1, "i")];
+    let mut out = String::new();
+    for (value, letters) in PARTS {
+        while n >= value && out.len() < 20 {
+            out += letters;
+            n -= value;
+        }
+    }
+    out
+}
+
+/// The marks a list can have: its kind, the mark and its name.
+pub const LIST_STYLES: [(&str, &str, &str); 11] = [
+    ("ul", "disc", "Filled Round Bullet"),
+    ("ul", "circle", "Hollow Round Bullet"),
+    ("ul", "square", "Filled Square Bullet"),
+    ("ul", "\"– \"", "Dash Bullet"),
+    ("ul", "\"→ \"", "Arrow Bullet"),
+    ("ul", "\"✓ \"", "Check Mark Bullet"),
+    ("ol", "decimal", "1. 2. 3."),
+    ("ol", "lower-alpha", "a. b. c."),
+    ("ol", "upper-alpha", "A. B. C."),
+    ("ol", "lower-roman", "i. ii. iii."),
+    ("ol", "upper-roman", "I. II. III."),
+];
+
 /// The mark of each paragraph that starts a list item.
 pub fn bullets(paras: &[Para]) -> Vec<Option<String>> {
     let mut count: Vec<(u32, usize)> = Vec::new();
@@ -141,14 +168,35 @@ pub fn bullets(paras: &[Para]) -> Vec<Option<String>> {
         out.push(item.filter(|b| starts && *b > 0).map(|b| {
             let list = &para.blocks[b - 1];
             if name(&list.tag) != "ol" {
-                return "•".into();
+                let over = para.blocks[..b - 1].iter().filter(|b| matches!(name(&b.tag), "ul" | "ol")).count();
+                let own = crate::parts::css(&list.tag, "list-style-type");
+                // As browsers do it, each list inside another has its own mark.
+                let kind = own.as_deref().unwrap_or(["disc", "circle", "square"][over.min(2)]);
+                return match kind { "circle" => "◦", "square" => "▪", k if k.starts_with(['"', '\'']) => k.trim_matches(['"', '\'', ' ']), _ => "•" }.into();
             }
             let at = count.iter().position(|c| c.0 == list.id()).unwrap_or_else(|| {
-                count.push((list.id(), 0));
+                let first: usize = crate::rich::attr(&list.tag, "start").and_then(|s| s.parse().ok()).unwrap_or(1);
+                count.push((list.id(), first.saturating_sub(1)));
                 count.len() - 1
             });
             count[at].1 += 1;
-            format!("{}.", count[at].1)
+            let n = count[at].1;
+            // After the z comes aa.
+            let letters = |mut n: usize| {
+                let mut out = Vec::new();
+                while n > 0 {
+                    out.push((b'a' + ((n - 1) % 26) as u8) as char);
+                    n = (n - 1) / 26;
+                }
+                out.iter().rev().collect::<String>()
+            };
+            match crate::parts::css(&list.tag, "list-style-type").as_deref() {
+                Some("lower-alpha" | "lower-latin") => format!("{}.", letters(n)),
+                Some("upper-alpha" | "upper-latin") => format!("{}.", letters(n).to_uppercase()),
+                Some("lower-roman") => format!("{}.", roman(n)),
+                Some("upper-roman") => format!("{}.", roman(n).to_uppercase()),
+                _ => format!("{n}."),
+            }
         }));
     }
     out
@@ -231,6 +279,6 @@ mod tests {
     fn numbers_lists() {
         let rich = Rich::parse("<ol><li>a</li><li>b<ul><li>c</li></ul></li><li>d</li></ol>").unwrap();
         let marks: Vec<_> = bullets(&rich.paras).into_iter().map(Option::unwrap).collect();
-        assert_eq!(marks, ["1.", "2.", "•", "3."]);
+        assert_eq!(marks, ["1.", "2.", "◦", "3."]);
     }
 }

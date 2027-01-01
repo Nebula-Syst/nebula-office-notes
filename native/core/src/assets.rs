@@ -22,7 +22,7 @@ fn extension(name: &str) -> Option<String> {
     ((1..=8).contains(&ext.len()) && ext.bytes().all(|b| b.is_ascii_alphanumeric())).then(|| ext.to_ascii_lowercase())
 }
 
-fn kind(ext: &str) -> &'static str {
+pub(crate) fn kind(ext: &str) -> &'static str {
     match ext {
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",

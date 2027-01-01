@@ -47,6 +47,12 @@ pub fn short(iso: &str) -> String {
     local(iso).map_or_else(String::new, |d| d.format(form).to_string())
 }
 
+/// "1/1/2027, 11:28:00", in what is exported.
+pub fn stamp(iso: &str) -> String {
+    let form = if locale() == Locale::en_US { "%-I:%M:%S %p" } else { "%-H:%M:%S" };
+    local(iso).map_or_else(String::new, |d| format!("{}, {}", short(iso), d.format(form)))
+}
+
 /// "1 ene 2027, 11:28", when something was kept.
 pub fn when(iso: &str) -> String {
     let form = if locale() == Locale::en_US { "%b %-d, %Y" } else { "%-d %b %Y" };
